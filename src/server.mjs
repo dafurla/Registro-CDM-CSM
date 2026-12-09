@@ -1,0 +1,3155 @@
+import http from 'http';
+import https from 'https';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { fileURLToPath } from 'url';
+import {
+  generateRegisterPdf,
+  generateQuadraturaPdf,
+  generateCalibrationPdf,
+  generateStatsPdf,
+  computeIncrementalPrintPlan,
+  inspectRegisterPdfWarnings,
+  REGISTER_GEOMETRY,
+} from './pdfEngine.mjs';
+import {
+  loadStoreWithMeta,
+  saveStore,
+  withStoreLock,
+  normalizeStoreShape,
+  syncCatalogsAndFlatArrays,
+  formatDestinatarioDisplay,
+} from './store.mjs';
+import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from './migrate.mjs';
+import { appendAuditEvent, readAuditEvents } from './audit.mjs';
+import {
+  validateAndNormalizeRow,
+  validateVenditaDirettaPayload,
+  syncCdmPrintFieldsFromVendite,
+  suggestNextPartitaForYear,
+  extractRowYear,
+  formatDateIt,
+  composeCdmNoteForPdf,
+} from './validation.mjs';
+import {
+  computeQuadratura,
+  checkCsmShipmentAgainstGiacenza,
+  checkCdmDirectSaleAgainstGiacenza,
+  checkCdmRowUpdateAgainstGiacenza,
+  getRowCdmVenditeDiretteList,
+} from './quadratura.mjs';
+import { formatGramsToIt } from './numbers.mjs';
+import {
+  filterRegisterRows,
+  hasAnyActiveFilter,
+  describeActiveFiltersIt,
+  buildPartitaHistory,
+} from './search.mjs';
+import { computeStatistics, generateStatsSvg } from './stats.mjs';
+import { runIntegrityCheck, getSystemStatusInfo, buildBackupPreview } from './integrity.mjs';
+import {
+  loadConfigSync,
+  saveConfig,
+  validateAndNormalizeConfig,
+} from './config.mjs';
+import {
+  ensureVolumesAndRowLinks,
+  getActiveOpenVolume,
+  getVolumeById,
+  buildVolumesSummary,
+  computeVolumeCoverMeta,
+  rolloverToNextVolume,
+} from './volumes.mjs';
+import {
+  ROLE_LABELS_IT,
+  loadUsersSync,
+  saveUsers,
+  sanitizeUser,
+  verifyPassword,
+  hashPassword,
+  validateNewUserPayload,
+  canRolePerform,
+  createAuthSessionManager,
+} from './auth.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
+const DEFAULT_DATA_DIR = path.resolve(__dirname, '..', 'data');
+const PKG_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+    return pkg.version || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+})();
+const DEFAULT_PORT = Number(process.env.PORT) || 3456;
+const DEFAULT_MAX_PORT = process.env.MAX_PORT
+  ? Number(process.env.MAX_PORT)
+  : process.env.PORT
+    ? DEFAULT_PORT + 10
+    : 3466;
+
+const SHARED_MODULES = new Set(['numbers.mjs', 'validation.mjs', 'quadratura.mjs', 'search.mjs', 'stats.mjs']);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.pdf': 'application/pdf',
+};
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > 25 * 1024 * 1024) {
+        reject(new Error('Payload troppo grande'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function escapeCsvCell(val) {
+  const s = val === null || val === undefined ? '' : String(val);
+  if (s.includes(';') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function buildRegisterCsv(type, rows, filterLabel = '') {
+  const cols = REGISTER_GEOMETRY[type].columns;
+  const extraCdmHeaders =
+    type === 'cdm'
+      ? [
+          'Zona di Produzione',
+          'Classe Sanitaria',
+          'Inizio Depurazione',
+          'Fine Depurazione',
+          'Temperatura (°C)',
+          'Vendite Dirette (DdT / Fatture)',
+        ]
+      : [];
+  const headerCols = [
+    ...cols.map((c) => c.label),
+    ...extraCdmHeaders,
+    'Stato',
+    'Motivo Annullamento',
+    'Operatore',
+  ];
+  const header = headerCols.map(escapeCsvCell).join(';');
+
+  const lines = rows.map((r) => {
+    const baseCells = cols.map((c) => {
+      const raw = type === 'cdm' && c.key === 'note' ? composeCdmNoteForPdf(r) : r[c.key];
+      if (c.isDate) return formatDateIt(raw, false);
+      if (c.isNumber) {
+        const gKey = `${c.key}Grams`;
+        if (Number.isInteger(r[gKey])) {
+          if (r[c.key] === '' && r[gKey] === 0) return '';
+          return formatGramsToIt(r[gKey], { thousandsSep: false });
+        }
+      }
+      return raw ?? '';
+    });
+    if (type === 'cdm') {
+      const salesSummary = getRowCdmVenditeDiretteList(r)
+        .map((v) => `${v.docLabel}${v.destinatario ? ' -> ' + v.destinatario : ''} (${formatGramsToIt(v.quantitaGrams, { thousandsSep: false })} Kg)`)
+        .join(' | ');
+      baseCells.push(
+        r.zonaProduzione || '',
+        r.classeSanitaria || '',
+        r.dataOraInizioDep ? r.dataOraInizioDep.replace('T', ' ') : '',
+        r.dataOraFineDep ? r.dataOraFineDep.replace('T', ' ') : '',
+        r.temperaturaAcqua ? String(r.temperaturaAcqua).replace('.', ',') : '',
+        salesSummary
+      );
+    }
+    baseCells.push(
+      r.stato === 'ANNULLATA' ? 'ANNULLATA' : 'ATTIVA',
+      r.annullataMotivo || '',
+      r.annullataDa || r.modificatoDa || r.creatoDa || ''
+    );
+    return baseCells.map(escapeCsvCell).join(';');
+  });
+
+  const prefixRows = filterLabel ? [escapeCsvCell(`Registro ${type.toUpperCase()} — ${filterLabel}`)] : [];
+  return '\uFEFF' + [...prefixRows, header, ...lines].join('\r\n');
+}
+
+function isCatalogItemUsed(catalogType, item, state) {
+  const allCdm = state.cdmRows || [];
+  const allCsm = state.csmRows || [];
+  if (catalogType === 'specie') {
+    const target = String(item.nome || '').trim().toLowerCase();
+    return (
+      allCdm.some((r) => String(r.specie || '').trim().toLowerCase() === target) ||
+      allCsm.some((r) => String(r.specie || '').trim().toLowerCase() === target)
+    );
+  }
+  if (catalogType === 'destinatari') {
+    const full = formatDestinatarioDisplay(item).toLowerCase();
+    const short = String(item.nome || '').trim().toLowerCase();
+    const usedInCsm = allCsm.some((r) => {
+      const d = String(r.destinatario || '').trim().toLowerCase();
+      return d && (d === full || d === short);
+    });
+    if (usedInCsm) return true;
+    return allCdm.some((r) =>
+      (Array.isArray(r.venditeDirette) ? r.venditeDirette : []).some((v) => {
+        const d = String(v?.destinatario || '').trim().toLowerCase();
+        return d && (d === full || d === short);
+      })
+    );
+  }
+  if (catalogType === 'fornitoriZone') {
+    const z = String(item.zona || '').trim().toLowerCase();
+    if (!z) return false;
+    return allCdm.some(
+      (r) =>
+        String(r.zonaProduzione || '').trim().toLowerCase() === z ||
+        String(r.note || '').toLowerCase().includes(z)
+    );
+  }
+  if (catalogType === 'sigleDdr') {
+    const sig = String(item.sigla || '').trim().toLowerCase();
+    if (!sig) return false;
+    return (
+      allCdm.some(
+        (r) =>
+          String(r.ddrIngressoSigla || '').trim().toLowerCase() === sig ||
+          String(r.ddrUscitaSigla || '').trim().toLowerCase() === sig
+      ) ||
+      allCsm.some((r) => String(r.ddrIngressoSigla || '').trim().toLowerCase() === sig)
+    );
+  }
+  return false;
+}
+
+function buildQuadraturaCsv(report, filterLabel = '') {
+  const headers = [
+    'Sezione',
+    'Partita CDM / Sped. CSM',
+    'Data',
+    'Specie',
+    'Uscita Netta CDM (Kg)',
+    'Vendita Diretta CDM DdT/Fatt. (Kg)',
+    'Spedito CSM Collegato (Kg)',
+    'Giacenza Residua (Kg)',
+    'Doc. Vendita Diretta / Sped. CSM',
+    'Giorni Trascorsi',
+    'Stato / Segnalazione',
+  ];
+
+  const statoLabels = {
+    QUADRATA: 'Quadrata (giacenza 0)',
+    PARZIALE: 'Giacenza parziale',
+    SENZA_SPEDIZIONI: 'In giacenza (nessuna uscita)',
+    FERMA_OLTRE_SOGLIA: `Giacenza ferma (>= ${report.sogliaGiorni} gg)`,
+    NEGATIVA: 'Giacenza negativa',
+  };
+
+  const lines = [];
+  for (const p of report.partite || []) {
+    const refs = [
+      ...(p.venditeDiretteDocs || []),
+      ...(p.spedizioniPartite || []).map((sp) => `CSM ${sp}`),
+    ].join(', ');
+    lines.push(
+      [
+        'Partita CDM',
+        p.partita,
+        formatDateIt(p.data, false),
+        p.specie,
+        formatGramsToIt(p.uscitaNettaGrams, { thousandsSep: false }),
+        formatGramsToIt(p.vendutoDirettoGrams || 0, { thousandsSep: false }),
+        formatGramsToIt(p.speditoCsmGrams, { thousandsSep: false }),
+        formatGramsToIt(p.giacenzaGrams, { thousandsSep: false }),
+        refs || '—',
+        p.giorniTrascorsi,
+        statoLabels[p.statoQuadratura] || p.statoQuadratura,
+      ]
+        .map(escapeCsvCell)
+        .join(';')
+    );
+  }
+
+  for (const info of report.csmSenzaPartitaCdm || []) {
+    lines.push(
+      [
+        'Informativo CSM',
+        info.partita,
+        formatDateIt(info.data, false),
+        info.specie,
+        '',
+        '',
+        formatGramsToIt(info.quantitaGrams, { thousandsSep: false }),
+        '',
+        '',
+        '',
+        info.motivoInformativo,
+      ]
+        .map(escapeCsvCell)
+        .join(';')
+    );
+  }
+
+  const prefixRows = filterLabel ? [escapeCsvCell(`Quadratura Partite — ${filterLabel}`)] : [];
+  return '\uFEFF' + [...prefixRows, headers.map(escapeCsvCell).join(';'), ...lines].join('\r\n');
+}
+
+function buildStatsCsv(stats, filterLabel = '') {
+  const fmtKg = (g) => formatGramsToIt(g || 0, { thousandsSep: false });
+  const rows = [];
+  rows.push(
+    [
+      'C.L.A.M. Soc. Coop. — Riepiloghi e Statistiche Molluschi (UE IT/41 CDM)',
+      filterLabel || 'Tutti i periodi',
+    ]
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  rows.push(
+    [
+      'Righe annullate escluse dai totali',
+      stats.escluseAnnullate.totale,
+      'CDM escluse',
+      stats.escluseAnnullate.cdm,
+      'CSM escluse',
+      stats.escluseAnnullate.csm,
+    ]
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  rows.push('');
+
+  // 1) Riepilogo per Specie
+  rows.push(
+    [
+      'RIEPILOGO PER SPECIE',
+      'N° Partite CDM',
+      'Ricevuti CDM (Kg)',
+      'Cali e Morie CDM (Kg)',
+      '% Calo CDM',
+      'Uscita CDM (Kg)',
+      'N° Spedizioni CSM',
+      'Ingresso CSM (Kg)',
+      'Cali e Morie CSM (Kg)',
+      '% Calo CSM',
+      'Confezionato e Spedito CSM (Kg)',
+    ]
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  for (const s of stats.perSpecie || []) {
+    rows.push(
+      [
+        s.specie,
+        s.partiteCdmCount,
+        fmtKg(s.ricevutiCdmGrams),
+        fmtKg(s.caliCdmGrams),
+        s.percCaloCdm,
+        fmtKg(s.uscitaCdmGrams),
+        s.spedizioniCsmCount,
+        fmtKg(s.ingressoCsmGrams),
+        fmtKg(s.caliCsmGrams),
+        s.percCaloCsm,
+        fmtKg(s.confezionatoCsmGrams),
+      ]
+        .map(escapeCsvCell)
+        .join(';')
+    );
+  }
+  rows.push(
+    [
+      'TOTALE GENERALE',
+      '',
+      fmtKg(stats.totali.ricevutiCdmGrams),
+      fmtKg(stats.totali.caliCdmGrams),
+      stats.totali.percCaloCdm,
+      fmtKg(stats.totali.uscitaCdmGrams),
+      '',
+      fmtKg(stats.totali.ingressoCsmGrams),
+      fmtKg(stats.totali.caliCsmGrams),
+      stats.totali.percCaloCsm,
+      fmtKg(stats.totali.confezionatoCsmGrams),
+    ]
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  rows.push('');
+
+  // 2) Riepilogo Mensile per Specie
+  rows.push(
+    [
+      'RIEPILOGO MENSILE PER SPECIE',
+      'Specie',
+      'Ricevuti CDM (Kg)',
+      'Cali CDM (Kg)',
+      '% Calo CDM',
+      'Uscita CDM (Kg)',
+      'Ingresso CSM (Kg)',
+      'Cali CSM (Kg)',
+      '% Calo CSM',
+      'Confezionato CSM (Kg)',
+    ]
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  for (const m of stats.mensile || []) {
+    for (const sp of m.dettaglioSpecie || []) {
+      rows.push(
+        [
+          m.periodo,
+          sp.specie,
+          fmtKg(sp.ricevutiCdmGrams),
+          fmtKg(sp.caliCdmGrams),
+          sp.percCaloCdm,
+          fmtKg(sp.uscitaCdmGrams),
+          fmtKg(sp.ingressoCsmGrams),
+          fmtKg(sp.caliCsmGrams),
+          sp.percCaloCsm,
+          fmtKg(sp.confezionatoCsmGrams),
+        ]
+          .map(escapeCsvCell)
+          .join(';')
+      );
+    }
+  }
+  rows.push('');
+
+  // 3) Riepilogo Annuale per Specie
+  rows.push(
+    [
+      'RIEPILOGO ANNUALE PER SPECIE',
+      'Specie',
+      'Ricevuti CDM (Kg)',
+      'Cali CDM (Kg)',
+      '% Calo CDM',
+      'Uscita CDM (Kg)',
+      'Ingresso CSM (Kg)',
+      'Cali CSM (Kg)',
+      '% Calo CSM',
+      'Confezionato CSM (Kg)',
+    ]
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  for (const a of stats.annuale || []) {
+    for (const sp of a.dettaglioSpecie || []) {
+      rows.push(
+        [
+          a.periodo,
+          sp.specie,
+          fmtKg(sp.ricevutiCdmGrams),
+          fmtKg(sp.caliCdmGrams),
+          sp.percCaloCdm,
+          fmtKg(sp.uscitaCdmGrams),
+          fmtKg(sp.ingressoCsmGrams),
+          fmtKg(sp.caliCsmGrams),
+          sp.percCaloCsm,
+          fmtKg(sp.confezionatoCsmGrams),
+        ]
+          .map(escapeCsvCell)
+          .join(';')
+      );
+    }
+  }
+  rows.push('');
+
+  // 4) Riepilogo per Destinatario (CSM)
+  rows.push(
+    ['RIEPILOGO PER DESTINATARIO (CSM)', 'N° Spedizioni', 'Ingresso (Kg)', 'Cali (Kg)', '% Calo', 'Confezionato e Spedito (Kg)']
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  for (const d of stats.perDestinatario || []) {
+    rows.push(
+      [
+        d.destinatario,
+        d.spedizioniCount,
+        fmtKg(d.ingressoGrams),
+        fmtKg(d.caliGrams),
+        d.percCalo,
+        fmtKg(d.confezionatoGrams),
+      ]
+        .map(escapeCsvCell)
+        .join(';')
+    );
+  }
+  rows.push('');
+
+  // 5) Riepilogo per Fornitore / Zona di produzione (CDM)
+  rows.push(
+    ['RIEPILOGO PER FORNITORE / ZONA (CDM)', 'Fornitore', 'Classe', 'N° Partite', 'Ricevuti (Kg)', 'Cali (Kg)', '% Calo', 'Uscita Depurata (Kg)']
+      .map(escapeCsvCell)
+      .join(';')
+  );
+  for (const z of stats.perZona || []) {
+    rows.push(
+      [
+        z.zona,
+        z.fornitore,
+        z.classe,
+        z.partiteCount,
+        fmtKg(z.ricevutiGrams),
+        fmtKg(z.caliGrams),
+        z.percCalo,
+        fmtKg(z.uscitaGrams),
+      ]
+        .map(escapeCsvCell)
+        .join(';')
+    );
+  }
+
+  return '\uFEFF' + rows.join('\r\n');
+}
+
+function extractOperatore(req, payload = {}) {
+  const fromBody = String(payload?.operatore ?? payload?._operatore ?? '').trim();
+  if (fromBody) return fromBody;
+  const hdr = req.headers['x-operatore'];
+  if (typeof hdr === 'string' && hdr.trim()) {
+    try {
+      return decodeURIComponent(hdr.trim());
+    } catch {
+      return hdr.trim();
+    }
+  }
+  return '';
+}
+
+function registerOperatoreInList(state, operatore) {
+  if (!operatore) return;
+  if (!Array.isArray(state.operatori)) state.operatori = [];
+  if (!state.operatori.some((o) => o.toLowerCase() === operatore.toLowerCase())) {
+    state.operatori.push(operatore);
+  }
+}
+
+export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } = {}) {
+  let appConfig = loadConfigSync(dataDir);
+  let users = loadUsersSync(dataDir);
+  const authSessions = createAuthSessionManager();
+
+  const initialLoad = loadStoreWithMeta(dataDir);
+  let state = initialLoad.readOnlyCorrupt
+    ? initialLoad.state
+    : migrateStateObject(initialLoad.state, appConfig);
+  let systemAlert = initialLoad.systemAlert;
+  let readOnlyCorrupt = initialLoad.readOnlyCorrupt;
+  let activePort = null;
+  let activeHost = '127.0.0.1';
+  let lastIntegrityReport = null;
+
+  const isAuthEnabled = () =>
+    Boolean(appConfig.rete?.abilitaLan || appConfig.rete?.richiediAutenticazione);
+
+  const getAuthenticatedUser = (req) =>
+    isAuthEnabled() ? authSessions.getSessionUser(req, users) : null;
+
+  const resolveOperatore = (req, payload = {}) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser) return authUser.nomeCompleto || authUser.username;
+    return extractOperatore(req, payload);
+  };
+
+  const requireAccess = (req, res, action = 'read') => {
+    if (!isAuthEnabled()) {
+      return { ok: true, user: null };
+    }
+    if (users.length === 0) {
+      sendJson(res, 401, {
+        ok: false,
+        code: 'BOOTSTRAP_REQUIRED',
+        error: 'Autenticazione attiva: crea il primo utente Amministratore per iniziare.',
+      });
+      return { ok: false, user: null };
+    }
+    const user = authSessions.getSessionUser(req, users);
+    if (!user) {
+      sendJson(res, 401, {
+        ok: false,
+        code: 'AUTH_REQUIRED',
+        error: 'Accesso richiesto: effettua il login con le tue credenziali.',
+      });
+      return { ok: false, user: null };
+    }
+    if (!canRolePerform(user.ruolo, action)) {
+      sendJson(res, 403, {
+        ok: false,
+        code: 'FORBIDDEN',
+        error: `Operazione non consentita per il ruolo "${ROLE_LABELS_IT[user.ruolo] || user.ruolo}".`,
+      });
+      return { ok: false, user };
+    }
+    return { ok: true, user };
+  };
+
+  const buildSessionCookie = (token, maxAgeSeconds) => {
+    const parts = [
+      `clam_sid=${token}`,
+      'HttpOnly',
+      'SameSite=Strict',
+      'Path=/',
+      `Max-Age=${maxAgeSeconds}`,
+    ];
+    if (isHttps) parts.push('Secure');
+    return parts.join('; ');
+  };
+
+  const getQuadraturaSnapshot = (customSoglia) => {
+    const soglia =
+      customSoglia !== undefined
+        ? Number(customSoglia)
+        : (state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5);
+    return computeQuadratura(state.cdmRows, state.csmRows, { sogliaGiorni: soglia });
+  };
+
+  const ensureWritableOr409 = (res) => {
+    if (readOnlyCorrupt) {
+      sendJson(res, 409, {
+        error:
+          'Archivio danneggiato senza backup valido disponibile: scrittura automatica bloccata per non sovrascrivere il file danneggiato. Ripristina un backup JSON.',
+      });
+      return false;
+    }
+    return true;
+  };
+
+  const requestHandler = async (req, res) => {
+    try {
+      const urlObj = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+      const pathname = urlObj.pathname;
+
+      // Healthcheck per avvio .bat e monitoraggio locale
+      if (req.method === 'GET' && pathname === '/health') {
+        return sendJson(res, 200, { ok: true, status: 'ok', port: activePort, host: activeHost });
+      }
+
+      // --- API AUTENTICAZIONE & MULTI-POSTAZIONE (3.5) ---
+      if (pathname === '/api/auth/status' && req.method === 'GET') {
+        const authUser = getAuthenticatedUser(req);
+        return sendJson(res, 200, {
+          ok: true,
+          authEnabled: isAuthEnabled(),
+          lanEnabled: Boolean(appConfig.rete?.abilitaLan),
+          needsBootstrap: isAuthEnabled() && users.length === 0,
+          hasAdminUser: users.some((u) => u.ruolo === 'admin' && u.attivo !== false),
+          user: sanitizeUser(authUser),
+        });
+      }
+
+      if (pathname === '/api/auth/bootstrap' && req.method === 'POST') {
+        if (users.length > 0) {
+          return sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' });
+        }
+        const payload = JSON.parse(await readBody(req));
+        const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, users);
+        if (!val.ok) return sendJson(res, 422, { error: val.error });
+
+        return await withStoreLock(dataDir, async () => {
+          users.push(val.user);
+          await saveUsers(users, dataDir);
+          const sess = authSessions.createSession(val.user.id, appConfig.rete?.sessioneDurataOre || 12);
+          await appendAuditEvent(dataDir, {
+            utente: val.user.nomeCompleto,
+            azione: 'CREAZIONE_UTENTE_ADMIN',
+            dettagli: { username: val.user.username, ruolo: 'admin' },
+          });
+          res.writeHead(201, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
+            'Cache-Control': 'no-store',
+          });
+          return res.end(
+            JSON.stringify({ ok: true, user: sanitizeUser(val.user), token: sess.token })
+          );
+        });
+      }
+
+      if (pathname === '/api/auth/login' && req.method === 'POST') {
+        const clientIp = req.socket?.remoteAddress || 'unknown';
+        const rl = authSessions.checkRateLimit(clientIp);
+        if (rl.blocked) {
+          return sendJson(res, 429, {
+            error: `Troppi tentativi di accesso errati. Riprova tra ${rl.retryAfterSec} secondi.`,
+          });
+        }
+        const payload = JSON.parse(await readBody(req));
+        const uname = String(payload.username ?? '').trim().toLowerCase();
+        const pwd = String(payload.password ?? '');
+        const found = users.find((u) => u.username === uname && u.attivo !== false);
+
+        if (!found || !verifyPassword(pwd, found.passwordSalt, found.passwordHash)) {
+          authSessions.recordFailedLogin(clientIp);
+          await appendAuditEvent(dataDir, {
+            utente: uname || 'sconosciuto',
+            azione: 'LOGIN_FALLITO',
+            dettagli: { ip: clientIp },
+          });
+          return sendJson(res, 401, { error: 'Username o password non corretti.' });
+        }
+
+        authSessions.clearFailedLogins(clientIp);
+        const sess = authSessions.createSession(found.id, appConfig.rete?.sessioneDurataOre || 12);
+        await appendAuditEvent(dataDir, {
+          utente: found.nomeCompleto || found.username,
+          azione: 'LOGIN_UTENTE',
+          dettagli: { username: found.username, ruolo: found.ruolo, ip: clientIp },
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
+          'Cache-Control': 'no-store',
+        });
+        return res.end(JSON.stringify({ ok: true, user: sanitizeUser(found), token: sess.token }));
+      }
+
+      if (pathname === '/api/auth/logout' && req.method === 'POST') {
+        const authUser = getAuthenticatedUser(req);
+        authSessions.destroySession(req);
+        if (authUser) {
+          await appendAuditEvent(dataDir, {
+            utente: authUser.nomeCompleto || authUser.username,
+            azione: 'LOGOUT_UTENTE',
+            dettagli: { username: authUser.username },
+          });
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Set-Cookie': buildSessionCookie('', 0),
+          'Cache-Control': 'no-store',
+        });
+        return res.end(JSON.stringify({ ok: true }));
+      }
+
+      // Moduli ES puri condivisi tra server e browser
+      const sharedMatch = /^\/shared\/([a-zA-Z0-9_.-]+\.mjs)$/.exec(pathname);
+      if (sharedMatch && req.method === 'GET') {
+        const modName = sharedMatch[1];
+        if (!SHARED_MODULES.has(modName)) {
+          return sendJson(res, 404, { error: 'Modulo condiviso non trovato' });
+        }
+        const modPath = path.join(__dirname, modName);
+        const code = await fs.promises.readFile(modPath, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        });
+        return res.end(code, 'utf8');
+      }
+
+      // Controllo accesso centralizzato per tutte le API quando l'autenticazione multi-postazione è attiva (3.5)
+      if (pathname.startsWith('/api/')) {
+        if (!requireAccess(req, res, 'read').ok) return;
+      }
+
+      // --- API VERIFICA PASSWORD DI FORZATURA REGISTRO UFFICIALE ("CLAM") ---
+      const FORZATURA_PASSWORD = 'CLAM';
+      if (pathname === '/api/forzatura/verify' && req.method === 'POST') {
+        const raw = await readBody(req);
+        const payload = raw ? JSON.parse(raw) : {};
+        const neededPerm =
+          payload.registro === 'csm'
+            ? 'write_csm'
+            : payload.registro === 'cdm'
+              ? 'write_cdm'
+              : 'read';
+        if (!requireAccess(req, res, neededPerm).ok) return;
+        const operatore = resolveOperatore(req, payload) || 'Operatore';
+        const pwd = String(payload.password ?? '').trim();
+        if (pwd !== FORZATURA_PASSWORD) {
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'FORZATURA_PASSWORD_ERRATA',
+            registro: payload.registro || null,
+            idRiga: payload.idRiga || null,
+            motivo: 'Tentativo di sblocco Forzatura con password errata',
+          });
+          return sendJson(res, 403, {
+            ok: false,
+            code: 'PASSWORD_FORZATURA_ERRATA',
+            error: 'Password di forzatura non corretta.',
+          });
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const resolveTargetVolume = (type, volumeIdParam = '') => {
+        if (volumeIdParam === 'all') return null;
+        if (volumeIdParam) return getVolumeById(state, volumeIdParam);
+        return (
+          getActiveOpenVolume(state, type) ||
+          (state.volumes || []).filter((v) => v.tipo === type).slice(-1)[0] ||
+          null
+        );
+      };
+
+      // --- API CONFIGURAZIONE AZIENDA E FRONTESPIZIO (3.1) ---
+      if (pathname === '/api/config') {
+        if (req.method === 'GET') {
+          return sendJson(res, 200, { ok: true, config: appConfig });
+        }
+        if (req.method === 'PUT') {
+          if (!requireAccess(req, res, 'admin').ok) return;
+          const payload = JSON.parse(await readBody(req));
+          const val = validateAndNormalizeConfig(payload, appConfig);
+          if (!val.ok) {
+            return sendJson(res, 422, {
+              ok: false,
+              error: 'Correggi i campi non validi nelle Impostazioni.',
+              errors: val.errors,
+            });
+          }
+          const wantsAuth = Boolean(val.config.rete.abilitaLan || val.config.rete.richiediAutenticazione);
+          const hasActiveAdmin = users.some((u) => u.ruolo === 'admin' && u.attivo !== false);
+          if (wantsAuth && !hasActiveAdmin) {
+            return sendJson(res, 422, {
+              ok: false,
+              error:
+                'Prima di attivare l’accesso LAN o l’autenticazione, crea almeno un utente con ruolo Amministratore nella sezione Utenti.',
+            });
+          }
+          const operatore = resolveOperatore(req, payload) || 'Amministratore';
+          return await withStoreLock(dataDir, async () => {
+            const prima = structuredClone(appConfig);
+            appConfig = await saveConfig(val.config, dataDir);
+
+            // Aggiorna la pagina finale del volume aperto se paginePerVolume è cambiato e contiene le righe già presenti
+            let stateTouched = false;
+            for (const reg of ['cdm', 'csm']) {
+              const openV = getActiveOpenVolume(state, reg);
+              if (openV) {
+                const listKey = reg === 'cdm' ? 'cdmRows' : 'csmRows';
+                const used = state[listKey].filter((r) => r.volumeId === openV.id).length;
+                const minPagesNeeded = Math.max(1, Math.ceil(used / REGISTER_GEOMETRY[reg].rowsPerPage));
+                const targetPages = Math.max(minPagesNeeded, appConfig.registri[reg].paginePerVolume);
+                const newEnd = openV.paginaIniziale + targetPages - 1;
+                if (openV.paginaFinale !== newEnd) {
+                  openV.paginaFinale = newEnd;
+                  stateTouched = true;
+                }
+              }
+            }
+            if (stateTouched && !readOnlyCorrupt) {
+              await saveStore(state, dataDir);
+            }
+
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: 'MODIFICA_CONFIGURAZIONE',
+              prima,
+              dopo: appConfig,
+            });
+            return sendJson(res, 200, {
+              ok: true,
+              config: appConfig,
+              volumesSummary: buildVolumesSummary(state, appConfig),
+            });
+          });
+        }
+      }
+
+      // --- API GESTIONE UTENTI E RUOLI (3.5) ---
+      if (pathname === '/api/users') {
+        if (!requireAccess(req, res, 'admin').ok) return;
+        if (req.method === 'GET') {
+          return sendJson(res, 200, { ok: true, users: users.map(sanitizeUser) });
+        }
+        if (req.method === 'POST') {
+          const payload = JSON.parse(await readBody(req));
+          const val = validateNewUserPayload(payload, users);
+          if (!val.ok) return sendJson(res, 422, { ok: false, error: val.error });
+          const operatore = resolveOperatore(req, payload) || 'Amministratore';
+
+          return await withStoreLock(dataDir, async () => {
+            users.push(val.user);
+            await saveUsers(users, dataDir);
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: 'CREAZIONE_UTENTE',
+              dettagli: sanitizeUser(val.user),
+            });
+            return sendJson(res, 201, {
+              ok: true,
+              user: sanitizeUser(val.user),
+              users: users.map(sanitizeUser),
+            });
+          });
+        }
+      }
+
+      const userItemMatch = /^\/api\/users\/([^/]+)$/.exec(pathname);
+      if (userItemMatch && req.method === 'PATCH') {
+        if (!requireAccess(req, res, 'admin').ok) return;
+        const targetId = userItemMatch[1];
+        const patch = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, patch) || 'Amministratore';
+
+        return await withStoreLock(dataDir, async () => {
+          const u = users.find((x) => x.id === targetId);
+          if (!u) return sendJson(res, 404, { error: 'Utente non trovato.' });
+
+          const nextRole = patch.ruolo !== undefined ? patch.ruolo : u.ruolo;
+          const nextActive = patch.attivo !== undefined ? Boolean(patch.attivo) : u.attivo !== false;
+          const remainingAdmins = users.filter(
+            (x) =>
+              x.id !== targetId &&
+              x.ruolo === 'admin' &&
+              x.attivo !== false
+          ).length;
+
+          if ((nextRole !== 'admin' || !nextActive) && u.ruolo === 'admin' && remainingAdmins === 0) {
+            return sendJson(res, 409, {
+              error: 'Impossibile disattivare o declassare l’unico utente Amministratore attivo.',
+            });
+          }
+
+          if (patch.nomeCompleto !== undefined) {
+            u.nomeCompleto = String(patch.nomeCompleto).trim() || u.username;
+          }
+          if (patch.ruolo !== undefined && ROLE_LABELS_IT[patch.ruolo]) {
+            u.ruolo = patch.ruolo;
+          }
+          if (patch.attivo !== undefined) {
+            u.attivo = Boolean(patch.attivo);
+            if (!u.attivo) authSessions.revokeUserSessions(u.id);
+          }
+          if (patch.newPassword !== undefined && String(patch.newPassword).length > 0) {
+            if (String(patch.newPassword).length < 8) {
+              return sendJson(res, 422, { error: 'La nuova password deve avere almeno 8 caratteri.' });
+            }
+            const { salt, hash } = hashPassword(patch.newPassword);
+            u.passwordSalt = salt;
+            u.passwordHash = hash;
+            authSessions.revokeUserSessions(u.id);
+          }
+
+          await saveUsers(users, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'MODIFICA_UTENTE',
+            dettagli: sanitizeUser(u),
+          });
+          return sendJson(res, 200, { ok: true, user: sanitizeUser(u), users: users.map(sanitizeUser) });
+        });
+      }
+
+      // --- API VOLUMI MULTIPLI DI REGISTRO (3.2) ---
+      if (pathname === '/api/volumes' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          volumes: buildVolumesSummary(state, appConfig),
+        });
+      }
+
+      const volRolloverMatch = /^\/api\/volumes\/(cdm|csm)\/rollover$/.exec(pathname);
+      if (volRolloverMatch && req.method === 'POST') {
+        if (!ensureWritableOr409(res)) return;
+        const type = volRolloverMatch[1];
+        if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
+        const payload = JSON.parse((await readBody(req)) || '{}');
+        const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+        return await withStoreLock(dataDir, async () => {
+          ensureVolumesAndRowLinks(state, appConfig);
+          const { closedVolume, newVolume } = rolloverToNextVolume(state, type, {
+            config: appConfig,
+            pagineNuovoVolume: payload.pagineNuovoVolume,
+            modalitaNumerazione: payload.modalitaNumerazione,
+            operatore,
+            noteChiusura: payload.noteChiusura || '',
+          });
+
+          appConfig.registri[type].numeroRegistro = newVolume.numero;
+          if (
+            payload.modalitaNumerazione === 'continua' ||
+            payload.modalitaNumerazione === 'riparti_da_1'
+          ) {
+            appConfig.registri[type].numerazioneNuovoVolume = payload.modalitaNumerazione;
+          }
+          await saveConfig(appConfig, dataDir);
+          await saveStore(state, dataDir);
+
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'CAMBIO_VOLUME',
+            registro: type,
+            motivo: payload.noteChiusura || `Chiusura volume e apertura Vol. n° ${newVolume.numero}`,
+            prima: closedVolume,
+            dopo: newVolume,
+          });
+
+          return sendJson(res, 201, {
+            ok: true,
+            closedVolume,
+            newVolume,
+            volumesSummary: buildVolumesSummary(state, appConfig),
+            config: appConfig,
+            state,
+          });
+        });
+      }
+
+      const volStatusMatch = /^\/api\/volumes\/([^/]+)$/.exec(pathname);
+      if (volStatusMatch && req.method === 'PATCH') {
+        if (!ensureWritableOr409(res)) return;
+        if (!requireAccess(req, res, 'admin').ok) return;
+        const volId = volStatusMatch[1];
+        const payload = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, payload) || 'Amministratore';
+
+        return await withStoreLock(dataDir, async () => {
+          const vol = getVolumeById(state, volId);
+          if (!vol) return sendJson(res, 404, { error: 'Volume non trovato.' });
+          const prima = structuredClone(vol);
+
+          if (payload.stato === 'archiviato') {
+            if (vol.stato === 'aperto') {
+              return sendJson(res, 409, {
+                error: 'Chiudi prima il volume corrente (aprendo il successivo) prima di archiviarlo.',
+              });
+            }
+            vol.stato = 'archiviato';
+          }
+          if (payload.note !== undefined) {
+            vol.note = String(payload.note).trim();
+          }
+
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'STATO_VOLUME',
+            registro: vol.tipo,
+            prima,
+            dopo: vol,
+          });
+
+          return sendJson(res, 200, {
+            ok: true,
+            volume: vol,
+            volumesSummary: buildVolumesSummary(state, appConfig),
+          });
+        });
+      }
+
+      // API: Audit log (sola lettura; ogni tentativo di modifica è rifiutato con 405)
+      if (pathname === '/api/audit' || pathname.startsWith('/api/audit/')) {
+        if (req.method !== 'GET') {
+          return sendJson(res, 405, {
+            error: "Il registro di audit è immutabile (append-only): nessuna modifica o cancellazione è consentita.",
+          });
+        }
+        const limit = Math.min(1000, Math.max(1, Number(urlObj.searchParams.get('limit')) || 200));
+        const registro = urlObj.searchParams.get('registro') || '';
+        const idRiga = urlObj.searchParams.get('idRiga') || '';
+        const events = await readAuditEvents(dataDir, { limit, registro, idRiga });
+        return sendJson(res, 200, { ok: true, events });
+      }
+
+      // API: Get complete state + metadata + quadratura live + config + volumi
+      if (req.method === 'GET' && pathname === '/api/state') {
+        ensureVolumesAndRowLinks(state, appConfig);
+        return sendJson(res, 200, {
+          ...state,
+          config: appConfig,
+          volumesSummary: buildVolumesSummary(state, appConfig),
+          currentUser: sanitizeUser(getAuthenticatedUser(req)),
+          authEnabled: isAuthEnabled(),
+          systemAlert,
+          readOnlyCorrupt,
+          quadratura: getQuadraturaSnapshot(),
+          geometry: {
+            cdm: { rowsPerPage: REGISTER_GEOMETRY.cdm.rowsPerPage, columns: REGISTER_GEOMETRY.cdm.columns },
+            csm: { rowsPerPage: REGISTER_GEOMETRY.csm.rowsPerPage, columns: REGISTER_GEOMETRY.csm.columns },
+          },
+        });
+      }
+
+      // API: Quadratura dedicata
+      if (req.method === 'GET' && pathname === '/api/quadratura') {
+        const sogliaParam = urlObj.searchParams.has('sogliaGiorni')
+          ? Number(urlObj.searchParams.get('sogliaGiorni'))
+          : undefined;
+        const filteredCdm = filterRegisterRows(state.cdmRows, urlObj.searchParams);
+        const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
+        const report = computeQuadratura(filteredCdm, filteredCsm, {
+          sogliaGiorni: sogliaParam ?? state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          report,
+          filterLabel: describeActiveFiltersIt(urlObj.searchParams),
+        });
+      }
+
+      // API: Storia completa di una partita CDM dall'audit log (3.3)
+      if (req.method === 'GET' && pathname === '/api/partita-history') {
+        const partita = (urlObj.searchParams.get('partita') || '').trim();
+        if (!partita) {
+          return sendJson(res, 400, { error: 'Specifica il numero di partita CDM da consultare.' });
+        }
+        const auditEvents = await readAuditEvents(dataDir, { limit: 200000 });
+        const history = buildPartitaHistory(partita, {
+          cdmRows: state.cdmRows,
+          csmRows: state.csmRows,
+          auditEvents,
+        });
+        return sendJson(res, 200, { ok: true, history });
+      }
+
+      // API: Riepiloghi e Statistiche con grafico SVG nativo (3.4)
+      if (req.method === 'GET' && pathname === '/api/stats') {
+        const from = (urlObj.searchParams.get('from') || '').trim();
+        const to = (urlObj.searchParams.get('to') || '').trim();
+        const stats = computeStatistics(state.cdmRows, state.csmRows, {
+          from,
+          to,
+          catalogs: state.catalogs,
+        });
+        const svg = generateStatsSvg(stats);
+        const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
+        return sendJson(res, 200, { ok: true, stats, svg, filterLabel });
+      }
+
+      // API: Stato del sistema, Verifica integrità ed elenco/anteprima Backup (3.7)
+      if (req.method === 'GET' && pathname === '/api/system/status') {
+        const status = await getSystemStatusInfo({
+          dataDir,
+          activePort,
+          host: activeHost,
+          appVersion: PKG_VERSION,
+          schemaVersion: state?.version || CURRENT_SCHEMA_VERSION,
+          lastIntegrityReport,
+        });
+        status.lanEnabled = Boolean(appConfig.rete?.abilitaLan);
+        status.authEnabled = isAuthEnabled();
+        return sendJson(res, 200, { ok: true, status });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/system/verify-integrity') {
+        lastIntegrityReport = await runIntegrityCheck({ state, dataDir });
+        return sendJson(res, 200, { ok: true, report: lastIntegrityReport });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/backups') {
+        const backupDir = path.join(dataDir, 'backup');
+        const backups = [];
+        if (fs.existsSync(backupDir)) {
+          const files = (await fs.promises.readdir(backupDir)).filter((f) =>
+            f.toLowerCase().endsWith('.json')
+          );
+          for (const f of files) {
+            const st = await fs.promises.stat(path.join(backupDir, f));
+            backups.push({
+              fileName: f,
+              sizeBytes: st.size,
+              modifiedAt: st.mtime.toISOString(),
+            });
+          }
+          backups.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
+        }
+        return sendJson(res, 200, { ok: true, backups });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/backups/preview') {
+        const payload = JSON.parse(await readBody(req));
+        let parsedArchive = null;
+        let sourceName = 'File selezionato';
+        if (payload.backupFileName) {
+          const safeName = path.basename(String(payload.backupFileName));
+          const fullPath = path.join(dataDir, 'backup', safeName);
+          if (!fs.existsSync(fullPath)) {
+            return sendJson(res, 404, { error: `Backup "${safeName}" non trovato nella cartella data/backup/.` });
+          }
+          parsedArchive = JSON.parse(await fs.promises.readFile(fullPath, 'utf8'));
+          sourceName = safeName;
+        } else if (typeof payload.rawJson === 'string') {
+          try {
+            parsedArchive = JSON.parse(payload.rawJson);
+          } catch (err) {
+            return sendJson(res, 400, { error: `Il file selezionato non è un JSON valido: ${err.message}` });
+          }
+          sourceName = payload.sourceName || 'File JSON esterno';
+        } else {
+          return sendJson(res, 400, { error: 'Specifica un backup dalla lista o carica un file JSON.' });
+        }
+
+        try {
+          const preview = buildBackupPreview(parsedArchive, sourceName);
+          return sendJson(res, 200, { ok: true, preview });
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message });
+        }
+      }
+
+      // API: Conferma presa visione avviso di sistema
+      if (req.method === 'POST' && pathname === '/api/ack-alert') {
+        if (!readOnlyCorrupt) {
+          systemAlert = null;
+        }
+        return sendJson(res, 200, { ok: true, systemAlert });
+      }
+
+      // API: Ripristino esplicito / guidato da backup JSON (da data/backup/ o file caricato, 3.7)
+      if (req.method === 'POST' && pathname === '/api/restore-backup') {
+        if (!requireAccess(req, res, 'admin').ok) return;
+        const raw = await readBody(req);
+        let bodyObj;
+        try {
+          bodyObj = JSON.parse(raw);
+        } catch (parseErr) {
+          return sendJson(res, 400, { error: `File di backup non valido: ${parseErr.message}` });
+        }
+
+        let archiveSourceObj = bodyObj;
+        let sourceName = 'File caricato';
+
+        if (bodyObj && (bodyObj.backupFileName || typeof bodyObj.rawJson === 'string')) {
+          if (bodyObj.confirmed !== true) {
+            return sendJson(res, 400, {
+              error: 'Conferma esplicita richiesta dopo la visualizzazione dell’anteprima del backup.',
+            });
+          }
+          if (bodyObj.backupFileName) {
+            const safeName = path.basename(String(bodyObj.backupFileName));
+            const fullPath = path.join(dataDir, 'backup', safeName);
+            if (!fs.existsSync(fullPath)) {
+              return sendJson(res, 404, { error: `Backup "${safeName}" non trovato.` });
+            }
+            try {
+              archiveSourceObj = JSON.parse(await fs.promises.readFile(fullPath, 'utf8'));
+              sourceName = safeName;
+            } catch (err) {
+              return sendJson(res, 400, { error: `Backup "${safeName}" danneggiato: ${err.message}` });
+            }
+          } else {
+            try {
+              archiveSourceObj = JSON.parse(bodyObj.rawJson);
+              sourceName = bodyObj.sourceName || 'File JSON esterno';
+            } catch (err) {
+              return sendJson(res, 400, { error: `File di backup non valido: ${err.message}` });
+            }
+          }
+        }
+
+        let imported;
+        try {
+          if (!archiveSourceObj || typeof archiveSourceObj !== 'object' || Array.isArray(archiveSourceObj)) {
+            throw new Error('Struttura JSON non valida');
+          }
+          imported = migrateStateObject(normalizeStoreShape(archiveSourceObj), appConfig);
+        } catch (parseErr) {
+          return sendJson(res, 400, { error: `File di backup non valido: ${parseErr.message}` });
+        }
+        const operatore = resolveOperatore(req, bodyObj) || 'Operatore';
+        return await withStoreLock(dataDir, async () => {
+          const dbFile = path.join(dataDir, 'archivio_clam.json');
+          let preRestoreBackupFile = null;
+          if (readOnlyCorrupt && fs.existsSync(dbFile)) {
+            const corruptSave = path.join(dataDir, `archivio_clam.corrotto_${Date.now()}.json`);
+            fs.renameSync(dbFile, corruptSave);
+            preRestoreBackupFile = path.basename(corruptSave);
+          } else if (fs.existsSync(dbFile)) {
+            // Backup preventivo dello stato attuale prima di sovrascrivere con il backup scelto
+            const backupDir = path.join(dataDir, 'backup');
+            await fs.promises.mkdir(backupDir, { recursive: true });
+            preRestoreBackupFile = `pre_ripristino_${Date.now()}.json`;
+            await fs.promises.copyFile(dbFile, path.join(backupDir, preRestoreBackupFile));
+          }
+          state = imported;
+          readOnlyCorrupt = false;
+          systemAlert = null;
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'RIPRISTINO_BACKUP',
+            motivo: `Ripristino guidato da "${sourceName}"`,
+            dettagli: {
+              sourceName,
+              preRestoreBackupFile,
+              cdmCount: state.cdmRows.length,
+              csmCount: state.csmRows.length,
+            },
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            sourceName,
+            preRestoreBackupFile,
+            state,
+            systemAlert,
+            readOnlyCorrupt,
+            quadratura: getQuadraturaSnapshot(),
+          });
+        });
+      }
+
+      // API: Salva SOLO anagrafiche e impostazioni (mai sovrascrittura diretta di cdmRows/csmRows!)
+      if (req.method === 'PUT' && pathname === '/api/state') {
+        if (!ensureWritableOr409(res)) return;
+        if (!requireAccess(req, res, 'admin').ok) return;
+        const raw = await readBody(req);
+        const patch = JSON.parse(raw);
+        if (patch.cdmRows !== undefined || patch.csmRows !== undefined) {
+          return sendJson(res, 400, {
+            error:
+              'La sovrascrittura massiva delle righe non è consentita per tutela del registro. Usa le API dedicate alle singole registrazioni.',
+          });
+        }
+        const operatore = resolveOperatore(req, patch) || 'Operatore';
+        return await withStoreLock(dataDir, async () => {
+          registerOperatoreInList(state, operatore);
+          if (Array.isArray(patch.specie)) state.specie = patch.specie;
+          if (Array.isArray(patch.destinatari)) state.destinatari = patch.destinatari;
+          if (Array.isArray(patch.duratePredefinite)) state.duratePredefinite = patch.duratePredefinite;
+          if (Array.isArray(patch.operatori)) state.operatori = patch.operatori;
+          if (Array.isArray(patch.profiliStampante)) state.profiliStampante = patch.profiliStampante;
+          if (patch.settings) {
+            state.settings = {
+              cdm: { ...state.settings.cdm, ...(patch.settings.cdm || {}) },
+              csm: { ...state.settings.csm, ...(patch.settings.csm || {}) },
+              general: { ...(state.settings.general || {}), ...(patch.settings.general || {}) },
+              quadratura: { ...(state.settings.quadratura || {}), ...(patch.settings.quadratura || {}) },
+            };
+          }
+          if (patch.catalogs && typeof patch.catalogs === 'object') {
+            state.catalogs = { ...state.catalogs, ...patch.catalogs };
+          }
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'MODIFICA_IMPOSTAZIONI',
+            dettagli: { keys: Object.keys(patch) },
+          });
+          return sendJson(res, 200, { ok: true, state, quadratura: getQuadraturaSnapshot() });
+        });
+      }
+
+      // API: Gestione Anagrafiche con divieto eliminazione voci già usate (solo disattivazione, 2.4)
+      const catCollectionMatch = /^\/api\/catalogs\/(specie|destinatari|fornitoriZone|sigleDdr)$/.exec(pathname);
+      if (catCollectionMatch && req.method === 'POST') {
+        if (!ensureWritableOr409(res)) return;
+        if (!requireAccess(req, res, 'admin').ok) return;
+        const catType = catCollectionMatch[1];
+        const payload = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+        return await withStoreLock(dataDir, async () => {
+          syncCatalogsAndFlatArrays(state);
+          const list = state.catalogs[catType];
+          let newItem = null;
+
+          if (catType === 'specie') {
+            const nome = String(payload.nome || '').trim();
+            if (!nome) return sendJson(res, 400, { error: 'Inserisci il nome della specie.' });
+            const existing = list.find((x) => x.nome.toLowerCase() === nome.toLowerCase());
+            if (existing) {
+              existing.attivo = true;
+              newItem = existing;
+            } else {
+              newItem = { id: crypto.randomUUID(), nome, attivo: true };
+              list.push(newItem);
+            }
+          } else if (catType === 'destinatari') {
+            const nome = String(payload.nome || '').trim();
+            const indirizzo = String(payload.indirizzo || '').trim();
+            if (!nome) return sendJson(res, 400, { error: 'Inserisci la ragione sociale o nome destinatario.' });
+            const existing = list.find(
+              (x) =>
+                x.nome.toLowerCase() === nome.toLowerCase() &&
+                String(x.indirizzo || '').toLowerCase() === indirizzo.toLowerCase()
+            );
+            if (existing) {
+              existing.attivo = true;
+              newItem = existing;
+            } else {
+              newItem = { id: crypto.randomUUID(), nome, indirizzo, attivo: true };
+              list.push(newItem);
+            }
+          } else if (catType === 'fornitoriZone') {
+            const fornitore = String(payload.fornitore || '').trim();
+            const zona = String(payload.zona || '').trim();
+            const classePredefinita = String(payload.classePredefinita || '').trim().toUpperCase();
+            if (!zona) return sendJson(res, 400, { error: 'Inserisci la zona di produzione.' });
+            newItem = { id: crypto.randomUUID(), fornitore, zona, classePredefinita, attivo: true };
+            list.push(newItem);
+          } else if (catType === 'sigleDdr') {
+            const sigla = String(payload.sigla || '').trim().toUpperCase();
+            const descrizione = String(payload.descrizione || '').trim();
+            if (!sigla) return sendJson(res, 400, { error: 'Inserisci la sigla DdR.' });
+            const existing = list.find((x) => x.sigla.toLowerCase() === sigla.toLowerCase());
+            if (existing) {
+              existing.attivo = true;
+              if (descrizione) existing.descrizione = descrizione;
+              newItem = existing;
+            } else {
+              newItem = { id: crypto.randomUUID(), sigla, descrizione, attivo: true };
+              list.push(newItem);
+            }
+          }
+
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'AGGIUNTA_ANAGRAFICA',
+            dettagli: { catalogo: catType, voce: newItem },
+          });
+          return sendJson(res, 201, { ok: true, item: newItem, state });
+        });
+      }
+
+      const catItemMatch = /^\/api\/catalogs\/(specie|destinatari|fornitoriZone|sigleDdr)\/([^/]+)$/.exec(pathname);
+      if (catItemMatch && (req.method === 'PATCH' || req.method === 'DELETE')) {
+        if (!ensureWritableOr409(res)) return;
+        if (!requireAccess(req, res, 'admin').ok) return;
+        const [, catType, itemId] = catItemMatch;
+        const operatore = resolveOperatore(req, {}) || 'Operatore';
+
+        return await withStoreLock(dataDir, async () => {
+          syncCatalogsAndFlatArrays(state);
+          const list = state.catalogs[catType];
+          const idx = list.findIndex((x) => x.id === itemId);
+          if (idx === -1) return sendJson(res, 404, { error: 'Voce anagrafica non trovata.' });
+          const targetItem = list[idx];
+
+          if (req.method === 'DELETE') {
+            if (isCatalogItemUsed(catType, targetItem, state)) {
+              return sendJson(res, 409, {
+                ok: false,
+                used: true,
+                error:
+                  'Questa voce è già utilizzata nelle registrazioni e non può essere eliminata: usa il pulsante "Disattiva".',
+              });
+            }
+            list.splice(idx, 1);
+            syncCatalogsAndFlatArrays(state);
+            await saveStore(state, dataDir);
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: 'RIMOZIONE_ANAGRAFICA',
+              dettagli: { catalogo: catType, voce: targetItem },
+            });
+            return sendJson(res, 200, { ok: true, state });
+          }
+
+          // PATCH: disattiva / riattiva o aggiorna campi descrittivi
+          const patch = JSON.parse(await readBody(req));
+          if (patch.attivo !== undefined) targetItem.attivo = Boolean(patch.attivo);
+          if (patch.indirizzo !== undefined && catType === 'destinatari') {
+            targetItem.indirizzo = String(patch.indirizzo).trim();
+          }
+          if (patch.descrizione !== undefined && catType === 'sigleDdr') {
+            targetItem.descrizione = String(patch.descrizione).trim();
+          }
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'STATO_ANAGRAFICA',
+            dettagli: { catalogo: catType, voce: targetItem },
+          });
+          return sendJson(res, 200, { ok: true, item: targetItem, state });
+        });
+      }
+
+      // API: Aggiungi nuova riga a CDM o CSM
+      const addMatch = /^\/api\/rows\/(cdm|csm)$/.exec(pathname);
+      if (addMatch && req.method === 'POST') {
+        if (!ensureWritableOr409(res)) return;
+        const type = addMatch[1];
+        if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const payload = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+        return await withStoreLock(dataDir, async () => {
+          ensureVolumesAndRowLinks(state, appConfig);
+          const openVol = getActiveOpenVolume(state, type);
+          if (!openVol) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'NESSUN_VOLUME_APERTO',
+              error: `Nessun volume aperto per il Registro ${type.toUpperCase()}. Apri un nuovo volume prima di registrare.`,
+            });
+          }
+
+          const volMeta = computeVolumeCoverMeta(openVol, appConfig.registri?.[type]);
+          const usedInVol = state[listKey].filter((r) => r.volumeId === openVol.id).length;
+          if (usedInVol >= volMeta.maxRows) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'VOLUME_PIENO',
+              error: `Il volume corrente (Registro ${type.toUpperCase()} n° ${openVol.numero}, pag. ${volMeta.daPag}–${volMeta.aPag}) è completo (${volMeta.maxRows} righe). Chiudi il volume e apri il successivo.`,
+              volume: openVol,
+              maxRows: volMeta.maxRows,
+            });
+          }
+
+          // Concorrenza multi-postazione (3.5): se due operatori salvano contemporaneamente il progressivo automatico successivo,
+          // riassegna atomicamente il primo progressivo libero dell'anno senza creare duplicati.
+          const candidatePayload = { ...payload };
+          const targetYear = extractRowYear(candidatePayload);
+          const rawCode = String(candidatePayload.partita || '').trim();
+          const alreadyUsedInYear =
+            rawCode &&
+            state[listKey].some(
+              (r) =>
+                extractRowYear(r) === targetYear &&
+                String(r.partita || '').trim().toLowerCase() === rawCode.toLowerCase()
+            );
+          if (!rawCode || (payload._autoPartita === true && alreadyUsedInYear)) {
+            candidatePayload.partita = suggestNextPartitaForYear(
+              type,
+              state[listKey],
+              candidatePayload.data
+            );
+          }
+
+          const valRes = validateAndNormalizeRow(type, candidatePayload, state[listKey], {
+            consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+            confirmedAmbiguous: payload._confirmedAmbiguous || {},
+          });
+
+          if (!valRes.ok) {
+            return sendJson(res, 422, {
+              ok: false,
+              error: 'Correggi i campi evidenziati prima di salvare.',
+              errors: valRes.errors,
+              warnings: valRes.warnings,
+              ambiguous: valRes.ambiguous,
+              cellPreviews: valRes.cellPreviews,
+            });
+          }
+
+          if (type === 'cdm' && String(payload._venditaNumDoc ?? '').trim()) {
+            const saleVal = validateVenditaDirettaPayload(
+              {
+                tipoDoc: payload._venditaTipoDoc || 'DDT',
+                numDoc: payload._venditaNumDoc,
+                destinatario: payload._venditaDestinatario || '',
+                data: valRes.normalized.data,
+                quantita: payload._venditaQuantita || valRes.normalized.quantitaUscita,
+                note: '',
+              },
+              {
+                defaultDate: valRes.normalized.data,
+                consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+                confirmedAmbiguousQuantita: payload._confirmedAmbiguous?._venditaQuantita,
+              }
+            );
+            if (!saleVal.ok) {
+              return sendJson(res, 422, {
+                ok: false,
+                error: Object.values(saleVal.errors)[0] || 'Dati vendita diretta non validi.',
+                errors: saleVal.errors,
+                ambiguous: saleVal.ambiguous,
+              });
+            }
+            if (saleVal.sale.quantitaGrams > valRes.normalized.quantitaUscitaGrams) {
+              const motivoForzatura = String(payload._motivoForzatura || '').trim();
+              if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+                return sendJson(res, 409, {
+                  ok: false,
+                  code: 'GIACENZA_SUPERATA',
+                  error: `La quantità in vendita diretta (${saleVal.sale.quantita} Kg) supera l'uscita depurata della riga (${valRes.normalized.quantitaUscita} Kg).`,
+                });
+              }
+              await appendAuditEvent(dataDir, {
+                utente: operatore,
+                azione: 'FORZATURA_GIACENZA',
+                registro: 'cdm',
+                partita: valRes.normalized.partita,
+                motivo: motivoForzatura,
+                dettagli: {
+                  partitaCdm: valRes.normalized.partita,
+                  uscitaNettaGrams: valRes.normalized.quantitaUscitaGrams,
+                  candidateGrams: saleVal.sale.quantitaGrams,
+                },
+              });
+            }
+            valRes.normalized.venditeDirette = [
+              {
+                id: crypto.randomUUID(),
+                ...saleVal.sale,
+                operatore,
+                createdAt: new Date().toISOString(),
+              },
+            ];
+            syncCdmPrintFieldsFromVendite(valRes.normalized);
+          }
+
+          if (type === 'csm') {
+            const giacCheck = checkCsmShipmentAgainstGiacenza(
+              state.cdmRows,
+              state.csmRows,
+              valRes.normalized
+            );
+            if (giacCheck.exceeds) {
+              const motivoForzatura = String(payload._motivoForzatura || '').trim();
+              if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+                return sendJson(res, 409, {
+                  ok: false,
+                  code: 'GIACENZA_SUPERATA',
+                  error: giacCheck.message,
+                  giacenzaCheck: giacCheck,
+                });
+              }
+              await appendAuditEvent(dataDir, {
+                utente: operatore,
+                azione: 'FORZATURA_GIACENZA',
+                registro: 'csm',
+                partita: valRes.normalized.partita,
+                motivo: motivoForzatura,
+                dettagli: giacCheck,
+              });
+            }
+          }
+
+          // Accodamento automatico alle righe con lo stesso Lotto / Partita (lotto === partita):
+          // se il Lotto/Partita esiste già nel volume corrente, la riga viene accodata subito dopo l'ultima riga con lo stesso numero.
+          // Se quel Lotto/Partita (o righe successive già stampate sul registro ufficiale) risulta già stampato,
+          // richiede conferma esplicita ("Registro già stampato: vuoi stampare comunque?").
+          const normTargetPartita = String(valRes.normalized.partita || '').trim().toLowerCase();
+          const sameLottoIndices = [];
+          if (normTargetPartita) {
+            state[listKey].forEach((r, idx) => {
+              if (
+                (!r.volumeId || r.volumeId === openVol.id) &&
+                String(r.partita || '').trim().toLowerCase() === normTargetPartita
+              ) {
+                sameLottoIndices.push(idx);
+              }
+            });
+          }
+
+          let queuedToExistingLotto = false;
+          let alreadyPrintedOnOfficial = false;
+          let targetInsertIndex = null;
+
+          if (sameLottoIndices.length > 0 && !payload._keepExactPosition) {
+            const lastSameLottoIdx = sameLottoIndices[sameLottoIndices.length - 1];
+            const anyLottoRowPrinted = sameLottoIndices.some((i) => state[listKey][i]?.stampata === true);
+            const anySubsequentPrinted = state[listKey]
+              .slice(lastSameLottoIdx + 1)
+              .some((r) => (!r.volumeId || r.volumeId === openVol.id) && r.stampata === true);
+            alreadyPrintedOnOfficial = anyLottoRowPrinted || anySubsequentPrinted;
+
+            if (alreadyPrintedOnOfficial && !payload._confermaAccodaStampato) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'REGISTRO_GIA_STAMPATO',
+                partita: valRes.normalized.partita,
+                anyLottoRowPrinted,
+                anySubsequentPrinted,
+                error: `Registro già stampato su registro ufficiale per il Lotto/Partita "${valRes.normalized.partita}". Vuoi stampare comunque e aggiungere la riga?`,
+              });
+            }
+            targetInsertIndex = lastSameLottoIdx + 1;
+            queuedToExistingLotto = true;
+          }
+
+          registerOperatoreInList(state, operatore);
+          const nowIso = new Date().toISOString();
+          const newRow = {
+            id: crypto.randomUUID(),
+            ...valRes.normalized,
+            volumeId: openVol.id,
+            rowVersion: 1,
+            stato: 'ATTIVA',
+            stampata: false,
+            createdAt: nowIso,
+            creatoDa: operatore,
+          };
+          // Rimuovi chiavi interne temporanee
+          delete newRow._insertAfterId;
+          delete newRow._insertAtIndex;
+          delete newRow._keepExactPosition;
+          delete newRow._confermaAccodaStampato;
+          delete newRow._passwordForzatura;
+          delete newRow._confirmedAmbiguous;
+          delete newRow._venditaTipoDoc;
+          delete newRow._venditaNumDoc;
+          delete newRow._venditaDestinatario;
+          delete newRow._venditaQuantita;
+          delete newRow._forzaGiacenza;
+          delete newRow._motivoForzatura;
+          delete newRow._autoPartita;
+          delete newRow._operatore;
+          delete newRow.operatore;
+
+          if (payload.rettificaDi) {
+            newRow.rettificaDi = String(payload.rettificaDi);
+          }
+
+          if (targetInsertIndex !== null) {
+            state[listKey].splice(targetInsertIndex, 0, newRow);
+          } else if (payload._insertAfterId) {
+            const idx = state[listKey].findIndex((r) => r.id === payload._insertAfterId);
+            if (idx !== -1) state[listKey].splice(idx + 1, 0, newRow);
+            else state[listKey].push(newRow);
+          } else if (Number.isInteger(payload._insertAtIndex)) {
+            const clampedIdx = Math.max(0, Math.min(state[listKey].length, payload._insertAtIndex));
+            state[listKey].splice(clampedIdx, 0, newRow);
+          } else {
+            state[listKey].push(newRow);
+          }
+
+          // Aggiorna automaticamente anagrafiche specie/destinatari/zone/sigle se nuove (2.4)
+          syncCatalogsAndFlatArrays(state);
+          if (newRow.specie && !state.catalogs.specie.some((s) => s.nome.toLowerCase() === newRow.specie.toLowerCase())) {
+            state.catalogs.specie.push({ id: crypto.randomUUID(), nome: newRow.specie, attivo: true });
+          }
+          const destCandidates = [];
+          if (type === 'csm' && newRow.destinatario) destCandidates.push(newRow.destinatario);
+          if (type === 'cdm' && Array.isArray(newRow.venditeDirette)) {
+            for (const v of newRow.venditeDirette) {
+              if (v?.destinatario) destCandidates.push(v.destinatario);
+            }
+          }
+          for (const dRaw of destCandidates) {
+            if (
+              dRaw &&
+              !state.catalogs.destinatari.some(
+                (d) => formatDestinatarioDisplay(d).toLowerCase() === dRaw.toLowerCase()
+              )
+            ) {
+              const dashIdx = dRaw.indexOf(' - ');
+              state.catalogs.destinatari.push({
+                id: crypto.randomUUID(),
+                nome: dashIdx !== -1 ? dRaw.slice(0, dashIdx).trim() : dRaw,
+                indirizzo: dashIdx !== -1 ? dRaw.slice(dashIdx + 3).trim() : '',
+                attivo: true,
+              });
+            }
+          }
+          if (
+            type === 'cdm' &&
+            newRow.zonaProduzione &&
+            !state.catalogs.fornitoriZone.some((z) => z.zona.toLowerCase() === newRow.zonaProduzione.toLowerCase())
+          ) {
+            state.catalogs.fornitoriZone.push({
+              id: crypto.randomUUID(),
+              fornitore: '',
+              zona: newRow.zonaProduzione,
+              classePredefinita: newRow.classeSanitaria || '',
+              attivo: true,
+            });
+          }
+          for (const sigVal of [newRow.ddrIngressoSigla, newRow.ddrUscitaSigla]) {
+            const cleanSig = String(sigVal || '').trim().toUpperCase();
+            if (cleanSig && !state.catalogs.sigleDdr.some((x) => x.sigla.toLowerCase() === cleanSig.toLowerCase())) {
+              state.catalogs.sigleDdr.push({ id: crypto.randomUUID(), sigla: cleanSig, descrizione: '', attivo: true });
+            }
+          }
+          syncCatalogsAndFlatArrays(state);
+
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: newRow.rettificaDi ? 'RETTIFICA_RIGA' : 'CREAZIONE_RIGA',
+            registro: type,
+            idRiga: newRow.id,
+            partita: newRow.partita,
+            prima: null,
+            dopo: newRow,
+            dettagli: queuedToExistingLotto
+              ? {
+                  accodataALottoEsistente: true,
+                  confermaRegistroGiaStampato: Boolean(
+                    alreadyPrintedOnOfficial && payload._confermaAccodaStampato
+                  ),
+                }
+              : undefined,
+          });
+
+          return sendJson(res, 201, {
+            ok: true,
+            row: newRow,
+            queuedToExistingLotto,
+            rows: state[listKey],
+            volumesSummary: buildVolumesSummary(state, appConfig),
+            warnings: valRes.warnings,
+            cellPreviews: valRes.cellPreviews,
+            quadratura: getQuadraturaSnapshot(),
+          });
+        });
+      }
+
+      // API: Storno / Annullamento riga (con opzionale creazione riga sostitutiva collegata)
+      const annullaMatch = /^\/api\/rows\/(cdm|csm)\/([^/]+)\/annulla$/.exec(pathname);
+      if (annullaMatch && req.method === 'POST') {
+        if (!ensureWritableOr409(res)) return;
+        const [, type, id] = annullaMatch;
+        if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const payload = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, payload);
+        const motivo = String(payload.motivo || '').trim();
+
+        if (!operatore) {
+          return sendJson(res, 400, { error: "Inserisci il nome dell'operatore che esegue lo storno." });
+        }
+        if (motivo.length < 3) {
+          return sendJson(res, 400, {
+            error: "Inserisci il motivo obbligatorio dell'annullamento (almeno 3 caratteri).",
+          });
+        }
+
+        return await withStoreLock(dataDir, async () => {
+          ensureVolumesAndRowLinks(state, appConfig);
+          const idx = state[listKey].findIndex((r) => r.id === id);
+          if (idx === -1) return sendJson(res, 404, { error: 'Riga non trovata' });
+          const existing = state[listKey][idx];
+
+          const rowVol = getVolumeById(state, existing.volumeId);
+          if (rowVol && rowVol.stato !== 'aperto') {
+            return sendJson(res, 409, {
+              code: 'VOLUME_CHIUSO',
+              error: `Impossibile stornare: la riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) di sola lettura.`,
+            });
+          }
+
+          if (
+            payload.expectedVersion !== undefined &&
+            Number(payload.expectedVersion) !== (existing.rowVersion || 1)
+          ) {
+            return sendJson(res, 409, {
+              code: 'CONFLITTO_VERSIONE',
+              error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore. L’elenco verrà ricaricato.`,
+            });
+          }
+
+          if (existing.stato === 'ANNULLATA') {
+            return sendJson(res, 409, { error: 'Questa riga risulta già annullata.' });
+          }
+
+          const prima = structuredClone(existing);
+          const nowIso = new Date().toISOString();
+          registerOperatoreInList(state, operatore);
+
+          existing.stato = 'ANNULLATA';
+          existing.annullataAt = nowIso;
+          existing.annullataDa = operatore;
+          existing.annullataMotivo = motivo;
+          existing.rowVersion = (existing.rowVersion || 1) + 1;
+
+          let rettificaRow = null;
+          if (payload.creaRettifica) {
+            const baseRettifica = {
+              ...prima,
+              ...(payload.datiRettifica || {}),
+              partita:
+                payload.datiRettifica?.partita ||
+                suggestNextPartitaForYear(type, state[listKey], prima.data),
+            };
+            delete baseRettifica.id;
+            delete baseRettifica.stato;
+            delete baseRettifica.stampata;
+            delete baseRettifica.stampataAt;
+            delete baseRettifica.stampataPagina;
+            delete baseRettifica.annullataAt;
+            delete baseRettifica.annullataDa;
+            delete baseRettifica.annullataMotivo;
+
+            const valRett = validateAndNormalizeRow(type, baseRettifica, state[listKey], {
+              consentiDateFuture: true, // Permette rettifica fedele alla data originaria
+            });
+            if (!valRett.ok) {
+              // Ripristina in memoria prima di restituire errore
+              state[listKey][idx] = prima;
+              return sendJson(res, 422, {
+                ok: false,
+                error: 'Dati della riga sostitutiva non validi.',
+                errors: valRett.errors,
+              });
+            }
+
+            const origNote = String(valRett.normalized.note || '').trim();
+            const linkTag = `Rettifica part. ${prima.partita}`;
+            if (!origNote.includes(linkTag)) {
+              valRett.normalized.note = origNote ? `${linkTag} - ${origNote}` : linkTag;
+            }
+
+            const openVolForRett = getActiveOpenVolume(state, type) || rowVol;
+            rettificaRow = {
+              id: crypto.randomUUID(),
+              ...valRett.normalized,
+              volumeId: openVolForRett ? openVolForRett.id : existing.volumeId,
+              rowVersion: 1,
+              stato: 'ATTIVA',
+              stampata: false,
+              rettificaDi: existing.id,
+              rettificaPartita: prima.partita,
+              createdAt: nowIso,
+              creatoDa: operatore,
+            };
+            existing.sostituitaDa = rettificaRow.id;
+            state[listKey].splice(idx + 1, 0, rettificaRow);
+          }
+
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'ANNULLAMENTO_RIGA',
+            registro: type,
+            idRiga: existing.id,
+            partita: existing.partita,
+            motivo,
+            prima,
+            dopo: existing,
+          });
+
+          if (rettificaRow) {
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: 'RETTIFICA_RIGA',
+              registro: type,
+              idRiga: rettificaRow.id,
+              partita: rettificaRow.partita,
+              motivo: `Sostituzione riga annullata ${prima.partita}`,
+              prima: { idRigaAnnullata: existing.id, partitaAnnullata: prima.partita },
+              dopo: rettificaRow,
+            });
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            row: existing,
+            rettificaRow,
+            rows: state[listKey],
+            volumesSummary: buildVolumesSummary(state, appConfig),
+            quadratura: getQuadraturaSnapshot(),
+          });
+        });
+      }
+
+      // API: Modifica ed Eliminazione singola riga (bloccata se già STAMPATA su registro ufficiale salvo Forzatura con password "CLAM")
+      const rowMatch = /^\/api\/rows\/(cdm|csm)\/([^/]+)$/.exec(pathname);
+      if (rowMatch) {
+        if (!ensureWritableOr409(res)) return;
+        const [, type, id] = rowMatch;
+        if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+
+        if (req.method === 'DELETE') {
+          const rawBody = await readBody(req);
+          let payload = {};
+          if (rawBody && rawBody.trim()) {
+            try {
+              payload = JSON.parse(rawBody);
+            } catch {
+              return sendJson(res, 400, { error: 'Payload JSON non valido.' });
+            }
+          }
+          const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+          return await withStoreLock(dataDir, async () => {
+            ensureVolumesAndRowLinks(state, appConfig);
+            const idx = state[listKey].findIndex((r) => r.id === id);
+            if (idx === -1) return sendJson(res, 404, { error: 'Riga non trovata' });
+            const existing = state[listKey][idx];
+
+            const rowVol = getVolumeById(state, existing.volumeId);
+            if (rowVol && rowVol.stato !== 'aperto') {
+              return sendJson(res, 409, {
+                code: 'VOLUME_CHIUSO',
+                error: `La riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) ed è di sola lettura.`,
+              });
+            }
+
+            if (
+              payload.expectedVersion !== undefined &&
+              Number(payload.expectedVersion) !== (existing.rowVersion || 1)
+            ) {
+              return sendJson(res, 409, {
+                code: 'CONFLITTO_VERSIONE',
+                error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
+              });
+            }
+
+            const isForzaturaValid =
+              String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
+            if (existing.stampata === true && !isForzaturaValid) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'RIGA_STAMPATA_UFFICIALE',
+                error:
+                  'Riga già stampata su registro ufficiale: non può essere eliminata o sostituita senza opzione "Forzatura".',
+              });
+            }
+
+            const prima = structuredClone(existing);
+            const prevRowId = idx > 0 ? state[listKey][idx - 1].id : null;
+            state[listKey].splice(idx, 1);
+
+            registerOperatoreInList(state, operatore);
+            syncCatalogsAndFlatArrays(state);
+            await saveStore(state, dataDir);
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: prima.stampata ? 'ELIMINAZIONE_FORZATA_STAMPATA' : 'ELIMINAZIONE_RIGA',
+              registro: type,
+              idRiga: id,
+              partita: prima.partita,
+              motivo: String(
+                payload.motivo ||
+                  (payload.perSostituzione
+                    ? 'Eliminazione riga per sostituzione'
+                    : 'Eliminazione riga')
+              ).trim(),
+              prima,
+              dopo: null,
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              deletedRow: prima,
+              deletedIndex: idx,
+              prevRowId,
+              rows: state[listKey],
+              volumesSummary: buildVolumesSummary(state, appConfig),
+              quadratura: getQuadraturaSnapshot(),
+            });
+          });
+        }
+
+        if (req.method === 'PUT') {
+          const payload = JSON.parse(await readBody(req));
+          const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+          return await withStoreLock(dataDir, async () => {
+            ensureVolumesAndRowLinks(state, appConfig);
+            const idx = state[listKey].findIndex((r) => r.id === id);
+            if (idx === -1) return sendJson(res, 404, { error: 'Riga non trovata' });
+            const existing = state[listKey][idx];
+
+            const rowVol = getVolumeById(state, existing.volumeId);
+            if (rowVol && rowVol.stato !== 'aperto') {
+              return sendJson(res, 409, {
+                code: 'VOLUME_CHIUSO',
+                error: `La riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) ed è di sola lettura.`,
+              });
+            }
+
+            if (
+              payload.expectedVersion !== undefined &&
+              Number(payload.expectedVersion) !== (existing.rowVersion || 1)
+            ) {
+              return sendJson(res, 409, {
+                code: 'CONFLITTO_VERSIONE',
+                error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
+              });
+            }
+
+            if (existing.stato === 'ANNULLATA') {
+              return sendJson(res, 409, {
+                error: 'La riga è annullata e non può più essere modificata.',
+              });
+            }
+            const isForzaturaValid =
+              String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
+            if (existing.stampata === true && !isForzaturaValid) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'RIGA_STAMPATA_UFFICIALE',
+                error:
+                  'La riga è già stata stampata su registro ufficiale e non può più essere modificata. Usa l’opzione "Forzatura" per sbloccarla.',
+              });
+            }
+
+            const mergedInput = { ...existing, ...payload };
+            const valRes = validateAndNormalizeRow(type, mergedInput, state[listKey], {
+              excludeRowId: id,
+              consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+              confirmedAmbiguous: payload._confirmedAmbiguous || {},
+            });
+
+            if (!valRes.ok) {
+              return sendJson(res, 422, {
+                ok: false,
+                error: 'Valori non validi nella riga modificata.',
+                errors: valRes.errors,
+                warnings: valRes.warnings,
+                ambiguous: valRes.ambiguous,
+                cellPreviews: valRes.cellPreviews,
+              });
+            }
+
+            if (type === 'cdm') {
+              const cdmGiacCheck = checkCdmRowUpdateAgainstGiacenza(
+                state.cdmRows,
+                state.csmRows,
+                valRes.normalized,
+                { excludeCdmRowId: id }
+              );
+              if (cdmGiacCheck.exceeds) {
+                const motivoForzatura = String(payload._motivoForzatura || '').trim();
+                if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+                  return sendJson(res, 409, {
+                    ok: false,
+                    code: 'GIACENZA_SUPERATA',
+                    error: cdmGiacCheck.message,
+                    giacenzaCheck: cdmGiacCheck,
+                  });
+                }
+                await appendAuditEvent(dataDir, {
+                  utente: operatore,
+                  azione: 'FORZATURA_GIACENZA',
+                  registro: 'cdm',
+                  idRiga: id,
+                  partita: valRes.normalized.partita,
+                  motivo: motivoForzatura,
+                  dettagli: cdmGiacCheck,
+                });
+              }
+            }
+
+            if (type === 'csm') {
+              const giacCheck = checkCsmShipmentAgainstGiacenza(
+                state.cdmRows,
+                state.csmRows,
+                valRes.normalized,
+                { excludeCsmRowId: id }
+              );
+              if (giacCheck.exceeds) {
+                const motivoForzatura = String(payload._motivoForzatura || '').trim();
+                if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+                  return sendJson(res, 409, {
+                    ok: false,
+                    code: 'GIACENZA_SUPERATA',
+                    error: giacCheck.message,
+                    giacenzaCheck: giacCheck,
+                  });
+                }
+                await appendAuditEvent(dataDir, {
+                  utente: operatore,
+                  azione: 'FORZATURA_GIACENZA',
+                  registro: 'csm',
+                  idRiga: id,
+                  partita: valRes.normalized.partita,
+                  motivo: motivoForzatura,
+                  dettagli: giacCheck,
+                });
+              }
+            }
+
+            const prima = structuredClone(existing);
+            registerOperatoreInList(state, operatore);
+
+            const updated = {
+              ...existing,
+              ...valRes.normalized,
+              id,
+              volumeId: existing.volumeId,
+              rowVersion: (existing.rowVersion || 1) + 1,
+              stato: existing.stato || 'ATTIVA',
+              stampata: Boolean(existing.stampata),
+              updatedAt: new Date().toISOString(),
+              modificatoDa: operatore,
+            };
+            delete updated._confirmedAmbiguous;
+            delete updated._forzaGiacenza;
+            delete updated._motivoForzatura;
+            delete updated._passwordForzatura;
+            delete updated._motivoForzaturaStampata;
+            delete updated.expectedVersion;
+            delete updated._operatore;
+            delete updated.operatore;
+
+            state[listKey][idx] = updated;
+            syncCatalogsAndFlatArrays(state);
+            await saveStore(state, dataDir);
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'MODIFICA_RIGA',
+              registro: type,
+              idRiga: id,
+              partita: updated.partita,
+              motivo: prima.stampata
+                ? String(
+                    payload._motivoForzaturaStampata ||
+                      'Modifica con Forzatura su riga già stampata su registro ufficiale'
+                  ).trim()
+                : undefined,
+              prima,
+              dopo: updated,
+            });
+
+            return sendJson(res, 200, {
+              ok: true,
+              row: updated,
+              rows: state[listKey],
+              warnings: valRes.warnings,
+              cellPreviews: valRes.cellPreviews,
+              quadratura: getQuadraturaSnapshot(),
+            });
+          });
+        }
+      }
+
+      // API: Scarichi multipli per Vendita Diretta (DdT o Fattura) su una partita CDM
+      const venditeAddMatch = /^\/api\/rows\/cdm\/([^/]+)\/vendite$/.exec(pathname);
+      if (venditeAddMatch && req.method === 'POST') {
+        if (!ensureWritableOr409(res)) return;
+        if (!requireAccess(req, res, 'write_cdm').ok) return;
+        const cdmId = venditeAddMatch[1];
+        const payload = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+        return await withStoreLock(dataDir, async () => {
+          ensureVolumesAndRowLinks(state, appConfig);
+          const idx = state.cdmRows.findIndex((r) => r.id === cdmId);
+          if (idx === -1) return sendJson(res, 404, { error: 'Partita CDM non trovata' });
+          const cdmRow = state.cdmRows[idx];
+
+          const rowVol = getVolumeById(state, cdmRow.volumeId);
+          if (rowVol && rowVol.stato !== 'aperto') {
+            return sendJson(res, 409, {
+              code: 'VOLUME_CHIUSO',
+              error: `Impossibile registrare scarichi: la riga appartiene a un volume ${rowVol.stato} di sola lettura.`,
+            });
+          }
+          if (cdmRow.stato === 'ANNULLATA') {
+            return sendJson(res, 409, { error: 'Impossibile registrare vendite su una riga CDM annullata.' });
+          }
+
+          const isForzaturaValid =
+            String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
+          if (cdmRow.stampata === true && !isForzaturaValid) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'RIGA_STAMPATA_UFFICIALE',
+              error:
+                'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per aggiornare gli scarichi di vendita diretta.',
+            });
+          }
+
+          const saleVal = validateVenditaDirettaPayload(payload, {
+            defaultDate: cdmRow.data,
+            consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+            confirmedAmbiguousQuantita: payload._confirmedAmbiguousQuantita,
+          });
+          if (!saleVal.ok) {
+            return sendJson(res, 422, {
+              ok: false,
+              error: Object.values(saleVal.errors)[0] || 'Controlla i dati della vendita diretta.',
+              errors: saleVal.errors,
+              ambiguous: saleVal.ambiguous,
+            });
+          }
+
+          const giacCheck = checkCdmDirectSaleAgainstGiacenza(
+            state.cdmRows,
+            state.csmRows,
+            cdmRow.partita,
+            saleVal.sale.quantitaGrams
+          );
+          if (giacCheck.exceeds) {
+            const motivoForzatura = String(payload._motivoForzatura || '').trim();
+            if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'GIACENZA_SUPERATA',
+                error: giacCheck.message,
+                giacenzaCheck: giacCheck,
+              });
+            }
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: 'FORZATURA_GIACENZA',
+              registro: 'cdm',
+              idRiga: cdmRow.id,
+              partita: cdmRow.partita,
+              motivo: motivoForzatura,
+              dettagli: giacCheck,
+            });
+          }
+
+          const prima = structuredClone(cdmRow);
+          if (!Array.isArray(cdmRow.venditeDirette)) cdmRow.venditeDirette = [];
+          const newSale = {
+            id: crypto.randomUUID(),
+            ...saleVal.sale,
+            operatore,
+            createdAt: new Date().toISOString(),
+          };
+          cdmRow.venditeDirette.push(newSale);
+          syncCdmPrintFieldsFromVendite(cdmRow);
+          cdmRow.rowVersion = (cdmRow.rowVersion || 1) + 1;
+          cdmRow.updatedAt = new Date().toISOString();
+          cdmRow.modificatoDa = operatore;
+
+          registerOperatoreInList(state, operatore);
+          syncCatalogsAndFlatArrays(state);
+          if (
+            newSale.destinatario &&
+            !state.catalogs.destinatari.some(
+              (d) => formatDestinatarioDisplay(d).toLowerCase() === newSale.destinatario.toLowerCase()
+            )
+          ) {
+            const dashIdx = newSale.destinatario.indexOf(' - ');
+            state.catalogs.destinatari.push({
+              id: crypto.randomUUID(),
+              nome: dashIdx !== -1 ? newSale.destinatario.slice(0, dashIdx).trim() : newSale.destinatario,
+              indirizzo: dashIdx !== -1 ? newSale.destinatario.slice(dashIdx + 3).trim() : '',
+              attivo: true,
+            });
+            syncCatalogsAndFlatArrays(state);
+          }
+
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'VENDITA_DIRETTA_CDM',
+            registro: 'cdm',
+            idRiga: cdmRow.id,
+            partita: cdmRow.partita,
+            motivo: `${newSale.tipoDoc === 'FATTURA' ? 'Fattura' : 'DdT'} n° ${newSale.numDoc} (${newSale.quantita} Kg)${newSale.destinatario ? ' -> ' + newSale.destinatario : ''}`,
+            prima,
+            dopo: cdmRow,
+          });
+
+          return sendJson(res, 201, {
+            ok: true,
+            sale: newSale,
+            row: cdmRow,
+            rows: state.cdmRows,
+            quadratura: getQuadraturaSnapshot(),
+          });
+        });
+      }
+
+      const venditeDelMatch = /^\/api\/rows\/cdm\/([^/]+)\/vendite\/([^/]+)$/.exec(pathname);
+      if (venditeDelMatch && req.method === 'DELETE') {
+        if (!ensureWritableOr409(res)) return;
+        if (!requireAccess(req, res, 'write_cdm').ok) return;
+        const [, cdmId, saleId] = venditeDelMatch;
+        const rawBody = await readBody(req);
+        const payload = rawBody && rawBody.trim() ? JSON.parse(rawBody) : {};
+        const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+        return await withStoreLock(dataDir, async () => {
+          ensureVolumesAndRowLinks(state, appConfig);
+          const cdmRow = state.cdmRows.find((r) => r.id === cdmId);
+          if (!cdmRow) return sendJson(res, 404, { error: 'Partita CDM non trovata' });
+
+          const rowVol = getVolumeById(state, cdmRow.volumeId);
+          if (rowVol && rowVol.stato !== 'aperto') {
+            return sendJson(res, 409, {
+              code: 'VOLUME_CHIUSO',
+              error: `Impossibile rimuovere scarichi: il volume è ${rowVol.stato}.`,
+            });
+          }
+
+          const isForzaturaValid =
+            String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
+          if (cdmRow.stampata === true && !isForzaturaValid) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'RIGA_STAMPATA_UFFICIALE',
+              error:
+                'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per rimuovere uno scarico.',
+            });
+          }
+
+          if (!Array.isArray(cdmRow.venditeDirette)) cdmRow.venditeDirette = [];
+          const sIdx = cdmRow.venditeDirette.findIndex((v) => v.id === saleId);
+          if (sIdx === -1) return sendJson(res, 404, { error: 'Scarico vendita diretta non trovato' });
+
+          const prima = structuredClone(cdmRow);
+          const [removedSale] = cdmRow.venditeDirette.splice(sIdx, 1);
+          syncCdmPrintFieldsFromVendite(cdmRow);
+          cdmRow.rowVersion = (cdmRow.rowVersion || 1) + 1;
+          cdmRow.updatedAt = new Date().toISOString();
+          cdmRow.modificatoDa = operatore;
+
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'RIMOZIONE_VENDITA_DIRETTA_CDM',
+            registro: 'cdm',
+            idRiga: cdmRow.id,
+            partita: cdmRow.partita,
+            motivo: `Rimosso scarico ${removedSale.tipoDoc} ${removedSale.numDoc} (${removedSale.quantita} Kg)`,
+            prima,
+            dopo: cdmRow,
+          });
+
+          return sendJson(res, 200, {
+            ok: true,
+            removedSale,
+            row: cdmRow,
+            rows: state.cdmRows,
+            quadratura: getQuadraturaSnapshot(),
+          });
+        });
+      }
+
+      // API: Trasferisci una partita CDM nel registro CSM (CDM -> CSM unidirezionale, scaricando tutta o parte della giacenza residua)
+      const transferMatch = /^\/api\/transfer-to-csm\/([^/]+)$/.exec(pathname);
+      if (transferMatch && req.method === 'POST') {
+        if (!ensureWritableOr409(res)) return;
+        if (!requireAccess(req, res, 'write_csm').ok) return;
+        const cdmId = transferMatch[1];
+        let payload = {};
+        const bodyStr = await readBody(req);
+        if (bodyStr) payload = JSON.parse(bodyStr);
+        const operatore = resolveOperatore(req, payload) || 'Operatore';
+
+        return await withStoreLock(dataDir, async () => {
+          ensureVolumesAndRowLinks(state, appConfig);
+          const openCsmVol = getActiveOpenVolume(state, 'csm');
+          if (!openCsmVol) {
+            return sendJson(res, 409, {
+              code: 'NESSUN_VOLUME_APERTO',
+              error: 'Nessun volume aperto per il Registro CSM. Apri un nuovo volume CSM prima di trasferire.',
+            });
+          }
+          const csmMeta = computeVolumeCoverMeta(openCsmVol, appConfig.registri?.csm);
+          const usedInCsmVol = state.csmRows.filter((r) => r.volumeId === openCsmVol.id).length;
+          if (usedInCsmVol >= csmMeta.maxRows) {
+            return sendJson(res, 409, {
+              code: 'VOLUME_PIENO',
+              error: `Il volume CSM corrente (n° ${openCsmVol.numero}) è completo (${csmMeta.maxRows} righe). Chiudi il volume CSM e apri il successivo.`,
+            });
+          }
+          const cdmRow = state.cdmRows.find((r) => r.id === cdmId);
+          if (!cdmRow) return sendJson(res, 404, { error: 'Partita CDM non trovata' });
+          if (cdmRow.stato === 'ANNULLATA') {
+            return sendJson(res, 409, {
+              error: 'Impossibile trasferire al CSM una partita CDM annullata.',
+            });
+          }
+
+          const quad = getQuadraturaSnapshot();
+          const cdmQuad = quad.giacenzaByCdmId[cdmId];
+          const dispGrams = cdmQuad ? cdmQuad.giacenzaGrams : (cdmRow.quantitaUscitaGrams || 0);
+
+          if (!payload.quantitaIngresso && dispGrams <= 0 && !payload._forzaGiacenza) {
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'GIACENZA_SUPERATA',
+              error: `La partita CDM ${cdmRow.partita} non ha giacenza residua disponibile (${formatGramsToIt(dispGrams)} Kg).`,
+              giacenzaCheck: {
+                exceeds: true,
+                partitaCdm: cdmRow.partita,
+                disponibilePrimaGrams: dispGrams,
+                candidateGrams: cdmRow.quantitaUscitaGrams || 0,
+                eccedenzaGrams: Math.abs(dispGrams - (cdmRow.quantitaUscitaGrams || 0)),
+              },
+            });
+          }
+
+          const targetDate = payload.data || cdmRow.data || new Date().toISOString().slice(0, 10);
+          const suggestedPartita =
+            payload.partita || suggestNextPartitaForYear('csm', state.csmRows, targetDate);
+          const qtyStr =
+            payload.quantitaIngresso ||
+            (dispGrams > 0 ? formatGramsToIt(dispGrams) : cdmRow.quantitaUscita || cdmRow.quantitaIngresso);
+
+          const cdmSiglaUpper = String(cdmRow.ddrUscitaSigla || '').trim().toUpperCase();
+          const isDirectSaleSigla = ['DDT', 'FT', 'FATT', 'FATT.', 'FATTURA', 'DDT/FT'].includes(cdmSiglaUpper);
+
+          const rawCsm = {
+            partita: suggestedPartita,
+            data: targetDate,
+            ddtIngresso: payload.ddtIngresso || '',
+            ddrIngressoSigla: payload.ddrIngressoSigla ?? (isDirectSaleSigla ? '' : cdmRow.ddrUscitaSigla || ''),
+            ddrIngressoNum: payload.ddrIngressoNum ?? (isDirectSaleSigla ? '' : cdmRow.ddrUscitaNum || ''),
+            partitaCdm: cdmRow.partita || '',
+            specie: cdmRow.specie || '',
+            quantitaIngresso: qtyStr,
+            caliMorie: payload.caliMorie ?? '0',
+            pesoConfezionato: qtyStr,
+            ddtUscita: payload.ddtUscita || '',
+            destinatario: payload.destinatario || '',
+            note: payload.note || (cdmRow.note ? `Da CDM part. ${cdmRow.partita}` : ''),
+          };
+
+          const valRes = validateAndNormalizeRow('csm', rawCsm, state.csmRows, {
+            consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+          });
+          if (!valRes.ok) {
+            return sendJson(res, 422, {
+              ok: false,
+              error: 'Impossibile completare il trasferimento al CSM.',
+              errors: valRes.errors,
+            });
+          }
+
+          const giacCheck = checkCsmShipmentAgainstGiacenza(
+            state.cdmRows,
+            state.csmRows,
+            valRes.normalized
+          );
+          if (giacCheck.exceeds) {
+            const motivoForzatura = String(payload._motivoForzatura || '').trim();
+            if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'GIACENZA_SUPERATA',
+                error: giacCheck.message,
+                giacenzaCheck: giacCheck,
+              });
+            }
+            await appendAuditEvent(dataDir, {
+              utente: operatore,
+              azione: 'FORZATURA_GIACENZA',
+              registro: 'csm',
+              partita: valRes.normalized.partita,
+              motivo: motivoForzatura,
+              dettagli: giacCheck,
+            });
+          }
+
+          registerOperatoreInList(state, operatore);
+          const csmRow = {
+            id: crypto.randomUUID(),
+            ...valRes.normalized,
+            volumeId: openCsmVol.id,
+            rowVersion: 1,
+            stato: 'ATTIVA',
+            stampata: false,
+            createdAt: new Date().toISOString(),
+            creatoDa: operatore,
+          };
+
+          // Se la riga CDM non era ancora stampata su registro ufficiale e "Al CSM n°" era vuoto,
+          // valorizza automaticamente "IT 41" per attestare il passaggio CDM -> CSM
+          if (!cdmRow.stampata && !String(cdmRow.alCsmNum || '').trim()) {
+            cdmRow.alCsmNum = 'IT 41';
+            cdmRow.rowVersion = (cdmRow.rowVersion || 1) + 1;
+          }
+
+          state.csmRows.push(csmRow);
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'TRASFERIMENTO_CSM',
+            registro: 'csm',
+            idRiga: csmRow.id,
+            partita: csmRow.partita,
+            prima: { cdmId: cdmRow.id, partitaCdm: cdmRow.partita },
+            dopo: csmRow,
+          });
+
+          return sendJson(res, 201, {
+            ok: true,
+            csmRow,
+            cdmRows: state.cdmRows,
+            csmRows: state.csmRows,
+            warnings: valRes.warnings,
+            quadratura: getQuadraturaSnapshot(),
+          });
+        });
+      }
+
+      // API: Piano di stampa incrementale / ristampa su prestampato A3 (2.1 + 3.2 per volume)
+      const printPlanMatch = /^\/api\/print\/plan\/(cdm|csm)$/.exec(pathname);
+      if (printPlanMatch && req.method === 'GET') {
+        const type = printPlanMatch[1];
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const targetVol = resolveTargetVolume(type, urlObj.searchParams.get('volumeId') || '');
+        const volRows = targetVol
+          ? state[listKey].filter((r) => !r.volumeId || r.volumeId === targetVol.id)
+          : state[listKey];
+        const reprintParam = urlObj.searchParams.get('reprintIds');
+        const reprintRowIds = reprintParam
+          ? reprintParam.split(',').map((s) => s.trim()).filter(Boolean)
+          : null;
+        const startPageNumber = targetVol
+          ? Number(targetVol.paginaIniziale) || 1
+          : Number(state.settings?.[type]?.startPageNumber) || 1;
+        const plan = computeIncrementalPrintPlan(volRows, {
+          startPageNumber,
+          rowsPerPage: REGISTER_GEOMETRY[type].rowsPerPage,
+          reprintRowIds,
+        });
+        return sendJson(res, 200, { ok: true, plan, volume: targetVol });
+      }
+
+      // API: Conferma esplicita "Ho stampato correttamente" -> marca le righe come stampate (2.1 + 3.2)
+      const printConfirmMatch = /^\/api\/print\/confirm\/(cdm|csm)$/.exec(pathname);
+      if (printConfirmMatch && req.method === 'POST') {
+        if (!ensureWritableOr409(res)) return;
+        const type = printConfirmMatch[1];
+        if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const payload = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, payload);
+        const rowIds = Array.isArray(payload.rowIds) ? payload.rowIds : [];
+
+        if (!operatore) {
+          return sendJson(res, 400, { error: "Inserisci il nome dell'operatore per confermare la stampa." });
+        }
+        if (rowIds.length === 0) {
+          return sendJson(res, 400, { error: 'Nessuna riga selezionata da marcare come stampata.' });
+        }
+
+        return await withStoreLock(dataDir, async () => {
+          const targetVol = resolveTargetVolume(type, payload.volumeId || '');
+          const volRows = targetVol
+            ? state[listKey].filter((r) => !r.volumeId || r.volumeId === targetVol.id)
+            : state[listKey];
+          const targetSet = new Set(rowIds);
+          const startPageNumber = targetVol
+            ? Number(targetVol.paginaIniziale) || 1
+            : Number(state.settings?.[type]?.startPageNumber) || 1;
+          const rowsPerPage = REGISTER_GEOMETRY[type].rowsPerPage;
+          const nowIso = new Date().toISOString();
+          const markedRows = [];
+
+          registerOperatoreInList(state, operatore);
+          volRows.forEach((row, idx) => {
+            if (!targetSet.has(row.id)) return;
+            const pagina = startPageNumber + Math.floor(idx / rowsPerPage);
+            const rigaFoglio = (idx % rowsPerPage) + 1;
+            row.stampata = true;
+            row.stampataAt = nowIso;
+            row.stampataPagina = pagina;
+            row.stampataRigaFoglio = rigaFoglio;
+            row.stampataDa = operatore;
+            row.rowVersion = (row.rowVersion || 1) + 1;
+            markedRows.push({
+              id: row.id,
+              partita: row.partita,
+              pagina,
+              rigaFoglio,
+            });
+          });
+
+          syncCatalogsAndFlatArrays(state);
+          await saveStore(state, dataDir);
+          await appendAuditEvent(dataDir, {
+            utente: operatore,
+            azione: 'CONFERMA_STAMPA',
+            registro: type,
+            motivo: 'Conferma esplicita "Ho stampato correttamente"',
+            dettagli: {
+              markedCount: markedRows.length,
+              righe: markedRows,
+            },
+          });
+
+          return sendJson(res, 200, {
+            ok: true,
+            markedCount: markedRows.length,
+            markedRows,
+            rows: state[listKey],
+          });
+        });
+      }
+
+      // API: Richiesta di ristampa di una o più righe già stampate (registrata nell'audit, 2.1)
+      const printReprintMatch = /^\/api\/print\/reprint\/(cdm|csm)$/.exec(pathname);
+      if (printReprintMatch && req.method === 'POST') {
+        const type = printReprintMatch[1];
+        if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const payload = JSON.parse(await readBody(req));
+        const operatore = resolveOperatore(req, payload);
+        const motivo = String(payload.motivo || 'Ristampa riga su modulo').trim();
+        const rowIds = Array.isArray(payload.rowIds) ? payload.rowIds.filter(Boolean) : [];
+
+        if (!operatore) {
+          return sendJson(res, 400, { error: "Inserisci il nome dell'operatore per autorizzare la ristampa." });
+        }
+        if (rowIds.length === 0) {
+          return sendJson(res, 400, { error: 'Specifica almeno una riga da ristampare.' });
+        }
+
+        const targetSet = new Set(rowIds);
+        const targetPartite = state[listKey]
+          .filter((r) => targetSet.has(r.id))
+          .map((r) => r.partita);
+
+        await appendAuditEvent(dataDir, {
+          utente: operatore,
+          azione: 'RISTAMPA_RIGA',
+          registro: type,
+          idRiga: rowIds.length === 1 ? rowIds[0] : null,
+          partita: targetPartite.join(', '),
+          motivo,
+          dettagli: { rowIds, partite: targetPartite },
+        });
+
+        const pdfUrl = `/api/pdf/${type}?layoutMode=solo_dati_a3&includeCover=false&reprintIds=${encodeURIComponent(rowIds.join(','))}&download=1`;
+        return sendJson(res, 200, { ok: true, pdfUrl });
+      }
+
+      // API: Pagina PDF di calibrazione stampante con crocini e griglia in mm (2.2)
+      if (pathname === '/api/pdf/calibrazione' && req.method === 'GET') {
+        const profileId = urlObj.searchParams.get('profileId') || '';
+        const prof = (state.profiliStampante || []).find((p) => p.id === profileId);
+        const formatoCarta = urlObj.searchParams.get('formatoCarta') || prof?.formatoCarta || 'a3';
+        const offsetMmX = urlObj.searchParams.has('offsetMmX')
+          ? Number(urlObj.searchParams.get('offsetMmX'))
+          : (prof?.offsetMmX ?? 0);
+        const offsetMmY = urlObj.searchParams.has('offsetMmY')
+          ? Number(urlObj.searchParams.get('offsetMmY'))
+          : (prof?.offsetMmY ?? 0);
+        const scalaPercent = urlObj.searchParams.has('scalaPercent')
+          ? Number(urlObj.searchParams.get('scalaPercent'))
+          : (prof?.scalaPercent ?? 100);
+        const nomeProfilo = urlObj.searchParams.get('nomeProfilo') || prof?.nome || 'Calibrazione Manuale';
+
+        const pdfBuf = generateCalibrationPdf({
+          formatoCarta,
+          offsetMmX,
+          offsetMmY,
+          scalaPercent,
+          nomeProfilo,
+        });
+        const download = urlObj.searchParams.get('download') === '1';
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Length': pdfBuf.length,
+          'Content-Disposition': `${download ? 'attachment' : 'inline'}; filename="Pagina_Calibrazione_${formatoCarta.toUpperCase()}_CLAM.pdf"`,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(pdfBuf);
+      }
+
+      // API: Genera PDF Riepiloghi e Statistiche (3.4)
+      if (pathname === '/api/pdf/stats' && req.method === 'GET') {
+        const from = (urlObj.searchParams.get('from') || '').trim();
+        const to = (urlObj.searchParams.get('to') || '').trim();
+        const stats = computeStatistics(state.cdmRows, state.csmRows, {
+          from,
+          to,
+          catalogs: state.catalogs,
+        });
+        const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
+        const pdfBuf = generateStatsPdf(stats, filterLabel);
+        const dateTag = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Length': pdfBuf.length,
+          'Content-Disposition': `attachment; filename="Riepiloghi_Statistiche_CLAM_${dateTag}.pdf"`,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(pdfBuf);
+      }
+
+      // API: Genera PDF Report Quadratura
+      if (pathname === '/api/pdf/quadratura' && req.method === 'GET') {
+        const sogliaParam = urlObj.searchParams.has('sogliaGiorni')
+          ? Number(urlObj.searchParams.get('sogliaGiorni'))
+          : undefined;
+        const filteredCdm = filterRegisterRows(state.cdmRows, urlObj.searchParams);
+        const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
+        const report = computeQuadratura(filteredCdm, filteredCsm, {
+          sogliaGiorni: sogliaParam ?? state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5,
+        });
+        const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
+        const pdfBuf = generateQuadraturaPdf(report, filterLabel);
+        const dateTag = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Length': pdfBuf.length,
+          'Content-Disposition': `attachment; filename="Quadratura_Partite_CLAM_${dateTag}.pdf"`,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(pdfBuf);
+      }
+
+      // API: Verifica avvisi di troncamento celle ("…") prima della stampa PDF (2.6)
+      const pdfWarnMatch = /^\/api\/pdf-warnings\/(cdm|csm)$/.exec(pathname);
+      if (pdfWarnMatch && req.method === 'GET') {
+        const type = pdfWarnMatch[1];
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const isOnlyUnprinted = urlObj.searchParams.get('onlyUnprinted') === 'true';
+        const rowsToCheck = isOnlyUnprinted
+          ? state[listKey].filter((r) => !r.stampata)
+          : filterRegisterRows(state[listKey], urlObj.searchParams);
+        const opts = { ...(state.settings[type] || {}) };
+        const profileId = urlObj.searchParams.get('profileId') || opts.profiloStampanteId;
+        if (profileId) {
+          const prof = (state.profiliStampante || []).find((p) => p.id === profileId);
+          if (prof) {
+            opts.formatoCarta = prof.formatoCarta;
+            opts.scalaPercent = prof.scalaPercent;
+          }
+        }
+        if (urlObj.searchParams.has('layoutMode')) opts.layoutMode = urlObj.searchParams.get('layoutMode');
+        const warnings = inspectRegisterPdfWarnings({ type, rows: rowsToCheck, options: opts });
+        return sendJson(res, 200, { ok: true, warnings });
+      }
+
+      // API: Generate PDF (GET for live iframe preview or download, POST for custom subset/options)
+      const pdfMatch = /^\/api\/pdf\/(cdm|csm)$/.exec(pathname);
+      if (pdfMatch && (req.method === 'GET' || req.method === 'POST')) {
+        const type = pdfMatch[1];
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        let rowsToRender = state[listKey];
+        let opts = {
+          ...(state.settings[type] || {}),
+          veterinario: appConfig.veterinario,
+        };
+
+        // 3.1 & 3.2: calcola automaticamente "DA PAG.", "A PAG.", "N° PAGINE" e prima pagina dal volume selezionato o corrente
+        const volIdParam = req.method === 'GET' ? urlObj.searchParams.get('volumeId') || '' : '';
+        const targetVol = resolveTargetVolume(type, volIdParam);
+        if (targetVol) {
+          const coverMeta = computeVolumeCoverMeta(targetVol, appConfig.registri?.[type]);
+          opts.daPag = coverMeta.daPag;
+          opts.aPag = coverMeta.aPag;
+          opts.numPagine = coverMeta.numPagine;
+          opts.startPageNumber = coverMeta.paginaIniziale;
+          if (req.method === 'GET') {
+            rowsToRender = rowsToRender.filter((r) => !r.volumeId || r.volumeId === targetVol.id);
+          }
+        }
+
+        // Se è associato o passato un profilo stampante (2.2), applica offset X/Y, scala e formato carta
+        const requestedProfileId =
+          req.method === 'GET' && urlObj.searchParams.has('profileId')
+            ? urlObj.searchParams.get('profileId')
+            : opts.profiloStampanteId;
+        if (requestedProfileId) {
+          const prof = (state.profiliStampante || []).find((p) => p.id === requestedProfileId);
+          if (prof) {
+            opts.offsetMmX = prof.offsetMmX ?? 0;
+            opts.offsetMmY = prof.offsetMmY ?? 0;
+            opts.scalaPercent = prof.scalaPercent ?? 100;
+            opts.formatoCarta = prof.formatoCarta || 'a3';
+          }
+        }
+
+        if (req.method === 'POST') {
+          const body = JSON.parse(await readBody(req));
+          if (Array.isArray(body.rows)) rowsToRender = body.rows;
+          if (body.options) opts = { ...opts, ...body.options };
+        } else {
+          const isOnlyUnprinted = urlObj.searchParams.get('onlyUnprinted') === 'true';
+          const reprintParam = urlObj.searchParams.get('reprintIds');
+          const highlightParam = urlObj.searchParams.get('highlightIds');
+
+          // In stampa incrementale o ristampa usa l'intero array per rispettare l'esatto offset di riga (1..31) del foglio
+          if (!isOnlyUnprinted && !reprintParam) {
+            rowsToRender = filterRegisterRows(rowsToRender, urlObj.searchParams);
+            if (hasAnyActiveFilter(urlObj.searchParams)) {
+              opts.filterHeaderLabel = describeActiveFiltersIt(urlObj.searchParams);
+            }
+          }
+          if (isOnlyUnprinted) opts.onlyUnprinted = true;
+          if (reprintParam) {
+            opts.reprintRowIds = reprintParam.split(',').map((s) => s.trim()).filter(Boolean);
+          }
+          if (highlightParam) {
+            opts.highlightRowIds = highlightParam.split(',').map((s) => s.trim()).filter(Boolean);
+          }
+          for (const key of ['layoutMode', 'daPag', 'aPag', 'textColor']) {
+            if (urlObj.searchParams.has(key)) opts[key] = urlObj.searchParams.get(key);
+          }
+          for (const boolKey of ['includeCover', 'showPageNumbers']) {
+            if (urlObj.searchParams.has(boolKey)) {
+              opts[boolKey] = urlObj.searchParams.get(boolKey) === 'true';
+            }
+          }
+          for (const numKey of ['startPageNumber', 'minTablePages', 'offsetMmX', 'offsetMmY', 'scalaPercent']) {
+            if (urlObj.searchParams.has(numKey)) {
+              opts[numKey] = Number(urlObj.searchParams.get(numKey));
+            }
+          }
+          if (urlObj.searchParams.has('formatoCarta')) {
+            opts.formatoCarta = urlObj.searchParams.get('formatoCarta');
+          }
+        }
+
+        const pdfBuf = generateRegisterPdf({ type, rows: rowsToRender, options: opts });
+        const download = urlObj.searchParams.get('download') === '1';
+        const dateTag = new Date().toISOString().slice(0, 10);
+        const filename = `Registro_${type.toUpperCase()}_CLAM_${dateTag}.pdf`;
+
+        res.writeHead(200, {
+          'Content-Type': 'application/pdf',
+          'Content-Length': pdfBuf.length,
+          'Content-Disposition': `${download ? 'attachment' : 'inline'}; filename="${filename}"`,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(pdfBuf);
+      }
+
+      // API: Export CSV Riepiloghi e Statistiche (3.4)
+      if (pathname === '/api/export-csv/stats' && req.method === 'GET') {
+        const from = (urlObj.searchParams.get('from') || '').trim();
+        const to = (urlObj.searchParams.get('to') || '').trim();
+        const stats = computeStatistics(state.cdmRows, state.csmRows, {
+          from,
+          to,
+          catalogs: state.catalogs,
+        });
+        const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
+        const csv = buildStatsCsv(stats, filterLabel);
+        const dateTag = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="Riepiloghi_Statistiche_CLAM_${dateTag}.csv"`,
+        });
+        return res.end(csv, 'utf8');
+      }
+
+      // API: Export CSV per Quadratura
+      if (pathname === '/api/export-csv/quadratura' && req.method === 'GET') {
+        const sogliaParam = urlObj.searchParams.has('sogliaGiorni')
+          ? Number(urlObj.searchParams.get('sogliaGiorni'))
+          : undefined;
+        const filteredCdm = filterRegisterRows(state.cdmRows, urlObj.searchParams);
+        const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
+        const report = computeQuadratura(filteredCdm, filteredCsm, {
+          sogliaGiorni: sogliaParam ?? state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5,
+        });
+        const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
+        const csv = buildQuadraturaCsv(report, filterLabel);
+        const dateTag = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="Quadratura_Partite_CLAM_${dateTag}.csv"`,
+        });
+        return res.end(csv, 'utf8');
+      }
+
+      // API: Export CSV for Excel (CDM / CSM)
+      const csvMatch = /^\/api\/export-csv\/(cdm|csm)$/.exec(pathname);
+      if (csvMatch && req.method === 'GET') {
+        const type = csvMatch[1];
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const rows = filterRegisterRows(state[listKey], urlObj.searchParams);
+        const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
+        const csv = buildRegisterCsv(type, rows, filterLabel);
+        const dateTag = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="Registro_${type.toUpperCase()}_CLAM_${dateTag}.csv"`,
+        });
+        return res.end(csv, 'utf8');
+      }
+
+      // API: Export JSON archive backup
+      if (req.method === 'GET' && pathname === '/api/backup') {
+        const dateTag = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="Backup_Registri_CLAM_${dateTag}.json"`,
+        });
+        return res.end(JSON.stringify(state, null, 2), 'utf8');
+      }
+
+      // Serve original untouched template PDFs if user wants to inspect them
+      const origMatch = /^\/modelli\/(cdm|csm)\.pdf$/.exec(pathname);
+      if (origMatch && req.method === 'GET') {
+        const file = path.resolve(
+          __dirname,
+          '..',
+          'modelli',
+          origMatch[1] === 'cdm' ? 'Modello_CDM_Originale.pdf' : 'Modello_CSM_Originale.pdf'
+        );
+        const data = fs.readFileSync(file);
+        res.writeHead(200, { 'Content-Type': 'application/pdf' });
+        return res.end(data);
+      }
+
+      // Static files from public/
+      let relPath = pathname === '/' ? '/index.html' : pathname;
+      relPath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
+      const filePath = path.join(PUBLIC_DIR, relPath);
+      if (filePath.startsWith(PUBLIC_DIR) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        const ext = path.extname(filePath).toLowerCase();
+        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
+        return fs.createReadStream(filePath).pipe(res);
+      }
+
+      sendJson(res, 404, { error: 'Risorsa non trovata' });
+    } catch (err) {
+      console.error('Errore server:', err);
+      sendJson(res, 500, { error: err.message || 'Errore interno del server' });
+    }
+  };
+
+  return {
+    requestHandler,
+    server: http.createServer(requestHandler),
+    setActivePort(p, h = '127.0.0.1') {
+      activePort = p;
+      activeHost = h;
+    },
+    getState() {
+      return state;
+    },
+    getConfig() {
+      return appConfig;
+    },
+  };
+}
+
+export async function startServer({
+  startPort = null,
+  maxPort = null,
+  dataDir = DEFAULT_DATA_DIR,
+  bindHost = null,
+  quiet = false,
+} = {}) {
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  const diskConfig = loadConfigSync(dataDir);
+  // Vincolo inderogabile: di default il server si lega SEMPRE e SOLO a 127.0.0.1 salvo opzione esplicita in config.json (3.5)
+  const host =
+    bindHost ||
+    (diskConfig.rete?.abilitaLan ? diskConfig.rete.lanBindHost || '0.0.0.0' : '127.0.0.1');
+
+  const resolvedStartPort =
+    startPort !== null && startPort !== undefined
+      ? Number(startPort)
+      : process.env.PORT
+        ? Number(process.env.PORT)
+        : Number(diskConfig.rete?.portaPreferita) || DEFAULT_PORT;
+  const resolvedMaxPort =
+    maxPort !== null && maxPort !== undefined
+      ? Number(maxPort)
+      : process.env.MAX_PORT
+        ? Number(process.env.MAX_PORT)
+        : resolvedStartPort + 10;
+
+  const portFile = path.join(dataDir, '.port');
+  const errFile = path.join(dataDir, '.port.err');
+
+  // Se esiste un archivio JSON valido di versione precedente, esegue prima il backup e la migrazione
+  const dbFile = path.join(dataDir, 'archivio_clam.json');
+  if (fs.existsSync(dbFile)) {
+    try {
+      JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+      await migrateArchiveOnDisk(dataDir);
+    } catch {
+      // Se il JSON è corrotto, ci pensa loadStoreWithMeta a conservarlo e ripristinare l'ultimo backup
+    }
+  }
+
+  const useHttps = Boolean(
+    diskConfig.rete?.https?.abilitato &&
+      diskConfig.rete.https.certPath &&
+      diskConfig.rete.https.keyPath &&
+      fs.existsSync(diskConfig.rete.https.certPath) &&
+      fs.existsSync(diskConfig.rete.https.keyPath)
+  );
+
+  const app = createAppServer({ dataDir, isHttps: useHttps });
+  const server = useHttps
+    ? https.createServer(
+        {
+          cert: fs.readFileSync(diskConfig.rete.https.certPath),
+          key: fs.readFileSync(diskConfig.rete.https.keyPath),
+        },
+        app.requestHandler
+      )
+    : app.server;
+  const proto = useHttps ? 'https' : 'http';
+
+  const tryListen = (port) =>
+    new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.removeListener('listening', onListening);
+        if ((err.code === 'EADDRINUSE' || err.code === 'EACCES') && port < resolvedMaxPort) {
+          if (!quiet) {
+            console.warn(`  [AVVISO] Porta ${port} occupata su ${host}, tentativo su porta ${port + 1}...`);
+          }
+          resolve(tryListen(port + 1));
+          return;
+        }
+        const msg =
+          err.code === 'EADDRINUSE' || err.code === 'EACCES'
+            ? `Tutte le porte da ${resolvedStartPort} a ${resolvedMaxPort} risultano occupate su ${host}. Chiudi eventuali altre istanze aperte del programma.`
+            : `Impossibile avviare il server: ${err.message}`;
+        try {
+          fs.writeFileSync(errFile, msg, 'utf8');
+        } catch {}
+        reject(new Error(msg));
+      };
+
+      const onListening = () => {
+        server.removeListener('error', onError);
+        const addr = server.address();
+        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+        app.setActivePort(actualPort, host);
+        try {
+          if (fs.existsSync(errFile)) fs.unlinkSync(errFile);
+          fs.writeFileSync(portFile, String(actualPort), 'utf8');
+        } catch (writeErr) {
+          console.error('Impossibile scrivere file .port:', writeErr.message);
+        }
+        if (!quiet) {
+          console.log(`\n=============================================================`);
+          console.log(`  C.L.A.M. Soc. Coop. - Gestione Registri CDM & CSM`);
+          console.log(`  Server attivo su: ${proto}://${host}:${actualPort}`);
+          if (diskConfig.rete?.abilitaLan) {
+            console.log(`  [RETE LAN ATTIVA] Autenticazione utenti obbligatoria`);
+          }
+          if (actualPort !== resolvedStartPort) {
+            console.log(`  (Nota: porta predefinita ${resolvedStartPort} occupata, usata porta ${actualPort})`);
+          }
+          console.log(`=============================================================\n`);
+        }
+        resolve({ server, port: actualPort, host, protocol: proto, portFile });
+      };
+
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, host);
+    });
+
+  server.on('close', () => {
+    try {
+      if (fs.existsSync(portFile)) fs.unlinkSync(portFile);
+    } catch {}
+  });
+
+  return tryListen(resolvedStartPort);
+}
+
+const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isMainModule) {
+  startServer()
+    .then(({ server }) => {
+      const shutdown = () => {
+        server.close(() => process.exit(0));
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+    })
+    .catch((err) => {
+      console.error(`\n[ERRORE CRITICO] ${err.message}\n`);
+      process.exit(1);
+    });
+}

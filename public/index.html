@@ -1,0 +1,960 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>C.L.A.M. Soc. Coop. — Registri Carico e Scarico CDM &amp; CSM</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="ce-stamp" title="Bollo Riconoscimento CEE UE IT/41 CDM">
+        <span>UE</span>
+        <strong>IT/41</strong>
+        <span>CDM</span>
+      </div>
+      <div class="brand-text">
+        <h1><span id="brandRagioneSociale">C.L.A.M. SOC. COOP.</span> — Registri Molluschi</h1>
+        <p id="brandIndirizzoSede">Carico e Scarico Reg. CE 853/04 • Chioggia (VE) - Località Saloni, 60</p>
+      </div>
+    </div>
+
+    <nav class="main-tabs" role="tablist">
+      <button class="tab-btn active" data-tab="cdm" id="tabBtnCdm">
+        <span class="tab-badge">CDM</span>
+        <div>
+          <strong>Centro Depurazione</strong>
+          <small>Mod. 1129 • <span id="countBadgeCdm">0</span> righe</small>
+        </div>
+      </button>
+      <button class="tab-btn" data-tab="csm" id="tabBtnCsm">
+        <span class="tab-badge csm">CSM</span>
+        <div>
+          <strong>Centro Smistamento / Spedizione</strong>
+          <small>Mod. 0276 • <span id="countBadgeCsm">0</span> righe</small>
+        </div>
+      </button>
+      <button class="tab-btn" data-tab="quadratura" id="tabBtnQuadratura">
+        <span class="tab-badge quad">⚖️</span>
+        <div>
+          <strong>Quadratura</strong>
+          <small><span id="countBadgeQuad">0</span> segnalaz.</small>
+        </div>
+      </button>
+      <button class="tab-btn" data-tab="stats" id="tabBtnStats">
+        <span class="tab-badge stats">📊</span>
+        <div>
+          <strong>Statistiche</strong>
+          <small>Specie, Mesi, Calo %</small>
+        </div>
+      </button>
+      <button class="tab-btn" data-tab="config" id="tabBtnConfig">
+        <span class="tab-badge neutral">⚙️</span>
+        <div>
+          <strong>Impostazioni</strong>
+          <small>Azienda, Stampanti, Utenti</small>
+        </div>
+      </button>
+      <button class="tab-btn" data-tab="system" id="tabBtnSystem">
+        <span class="tab-badge sys">🩺</span>
+        <div>
+          <strong>Stato Sistema</strong>
+          <small>Integrità &amp; Backup</small>
+        </div>
+      </button>
+    </nav>
+
+    <div class="top-actions">
+      <div class="operator-box" title="Operatore attivo registrato nell'audit log per ogni operazione">
+        <label for="operatoreInput" id="operatoreLabel">👤 Operatore:</label>
+        <input
+          type="text"
+          id="operatoreInput"
+          list="datalistOperatori"
+          placeholder="Il tuo nome..."
+          autocomplete="off"
+        />
+        <button type="button" class="btn btn-sm btn-ghost hidden" id="btnLogout" style="color:#bae6fd;border-color:rgba(255,255,255,0.25);padding:2px 7px;">🚪 Esci</button>
+      </div>
+      <span id="saveIndicator" class="save-indicator">Salvataggio attivo</span>
+      <button class="btn btn-outline" id="btnIncrementalPrint" title="Stampa su Registro Ufficiale e blocca modifiche alle righe stampate">
+        🖨️ Stampa Registro Ufficiale
+      </button>
+      <button class="btn btn-outline" id="btnTogglePreview" title="Mostra/Nascondi anteprima PDF affiancata">
+        👁️ Anteprima
+      </button>
+      <button class="btn btn-primary" id="btnDownloadPdf">
+        📥 PDF <span id="downloadTypeLabel">CDM</span>
+      </button>
+    </div>
+  </header>
+
+  <div id="systemAlertBanner" class="system-alert hidden" role="alert">
+    <div class="system-alert-text" id="systemAlertText"></div>
+    <button type="button" class="btn btn-sm btn-outline" id="btnAckSystemAlert">Ho preso visione</button>
+  </div>
+
+  <main class="workspace" id="workspaceGrid">
+    <section class="editor-pane">
+
+      <!-- SEZIONE REGISTRI CDM / CSM -->
+      <div id="registerSection">
+        <!-- Barra gestione Volumi multipli di registro (3.2) -->
+        <div class="volume-bar" id="volumeBar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <label for="volumeSelector" style="font-weight:700;font-size:12px;color:#0c2d48;">📚 Volume Registro:</label>
+            <select id="volumeSelector" style="padding:4px 8px;border-radius:6px;border:1px solid #94a3b8;font-weight:600;font-size:12px;"></select>
+            <span id="volumeStatusBadge"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="volumeCapacityInfo" style="font-size:11.5px;color:#334155;"></span>
+            <button type="button" class="btn btn-sm btn-outline hidden" id="btnArchiveClosedVolume" title="Segna questo volume chiuso come archiviato">🗄️ Archivia</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnOpenRolloverModal" title="Chiudi il volume corrente e apri il volume successivo">📕 Chiudi e Apri Nuovo Volume</button>
+          </div>
+        </div>
+        <div id="closedVolumeNotice" class="info-banner hidden" style="margin-bottom:8px;background:#fef3c7;border-color:#f59e0b;color:#78350f;"></div>
+
+        <div class="kpi-strip" id="kpiStrip"></div>
+
+        <div class="quick-species-bar">
+          <span class="quick-label">Scelta rapida specie:</span>
+          <div class="chips-wrap" id="speciesChips"></div>
+        </div>
+
+        <form class="entry-card" id="quickEntryForm" autocomplete="off" novalidate>
+          <div class="entry-card-header">
+            <h2 id="entryFormTitle">➕ Nuova Registrazione CDM (Centro Depurazione)</h2>
+            <div class="entry-card-tools">
+              <button type="button" class="btn btn-sm btn-ghost" id="btnResetEntry">Pulisci campi</button>
+              <button type="submit" class="btn btn-sm btn-success">➕ Aggiungi al Registro</button>
+            </div>
+          </div>
+          <div id="replacementModeBanner" class="info-banner hidden" style="margin-bottom:8px;background:#fef3c7;border-color:#f59e0b;color:#92400e;"></div>
+          <div class="entry-grid" id="entryFieldsContainer"></div>
+          <!-- Vendita diretta immediata DdT / Fattura + Mappatura colonne foglio prestampato Clodia Print -->
+          <div id="cdmExitQuickBar" class="traceability-bar hidden" style="background:#f0fdf4;border-color:#86efac;"></div>
+          <!-- Campi strutturati di tracciabilità CDM (2.3) -->
+          <div id="cdmTraceabilityBar" class="traceability-bar hidden"></div>
+        </form>
+
+        <div class="toolbar">
+          <div class="filters">
+            <div class="filter-item">
+              <label for="filterFrom">Dal</label>
+              <input type="date" id="filterFrom" />
+            </div>
+            <div class="filter-item">
+              <label for="filterTo">Al</label>
+              <input type="date" id="filterTo" />
+            </div>
+            <div class="filter-item">
+              <label for="filterPartita">Partita / Lotto</label>
+              <input type="text" id="filterPartita" placeholder="Es. 001/26" style="width:88px;" />
+            </div>
+            <div class="filter-item">
+              <label for="filterSpecie">Specie</label>
+              <select id="filterSpecie">
+                <option value="">Tutte le specie</option>
+              </select>
+            </div>
+            <div class="filter-item">
+              <label for="filterDocSigla">Sigla DdR</label>
+              <input type="text" id="filterDocSigla" list="datalistSigleDdr" placeholder="VE / CL" style="width:66px;" />
+            </div>
+            <div class="filter-item">
+              <label for="filterDocNum">N° DdT/DdR</label>
+              <input type="text" id="filterDocNum" placeholder="N° doc." style="width:78px;" />
+            </div>
+            <div class="filter-item">
+              <label for="filterDestinatario">Destinatario</label>
+              <input type="text" id="filterDestinatario" list="datalistDestinatari" placeholder="Cliente / filiale..." style="width:128px;" />
+            </div>
+            <div class="filter-item">
+              <label for="filterStato">Stato</label>
+              <select id="filterStato">
+                <option value="">Tutte</option>
+                <option value="ATTIVA">Attive</option>
+                <option value="ANNULLATA">Annullate</option>
+              </select>
+            </div>
+            <div class="filter-item">
+              <label for="filterStampata">Stampata</label>
+              <select id="filterStampata">
+                <option value="">Tutte</option>
+                <option value="si">Sì</option>
+                <option value="no">No (nuove)</option>
+              </select>
+            </div>
+            <div class="filter-item search-box">
+              <label for="filterQuery">Testo libero</label>
+              <input type="text" id="filterQuery" placeholder="Cerca ovunque (senza accenti)..." />
+            </div>
+            <button type="button" class="btn btn-sm btn-ghost" id="btnClearFilters" title="Azzera tutti i filtri">✕ Azzera</button>
+          </div>
+
+          <div class="toolbar-actions">
+            <label class="checkbox-inline" title="Se attivo, il PDF conterrà solo le righe filtrate visibili qui sotto con la dicitura del filtro in intestazione">
+              <input type="checkbox" id="chkPdfFilteredOnly" checked />
+              <span>PDF delle righe filtrate</span>
+            </label>
+            <button type="button" class="btn btn-sm btn-outline" id="btnOpenPartitaHistory" title="Consulta la storia completa e la giacenza di una partita CDM dall'audit log">🕒 Storia Partita</button>
+            <button type="button" class="btn btn-sm btn-outline" id="btnExportCsv">📊 Esporta CSV (Excel)</button>
+            <button type="button" class="btn btn-sm btn-outline" id="btnOpenAudit">📜 Registro Audit</button>
+          </div>
+        </div>
+
+        <div id="activeFilterBar" class="active-filter-bar hidden"></div>
+
+        <div class="table-container">
+          <table class="reg-table" id="registerTable">
+            <thead id="registerThead"></thead>
+            <tbody id="registerTbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- SEZIONE QUADRATURA PARTITE (1.4 + 2.7) -->
+      <div id="quadraturaSection" class="hidden">
+        <div class="config-card" style="margin-bottom: 14px;">
+          <div class="quad-header-bar">
+            <div>
+              <h2 style="margin:0;">⚖️ Quadratura Partite CDM (Vendite Dirette DdT/Fattura &amp; Passaggi a CSM)</h2>
+              <p class="muted" style="margin:3px 0 0;">
+                Verifica automatica tra quantità netta depurata in uscita dal CDM, vendite dirette (DdT o Fatture) e quote trasferite al CSM (CDM → CSM).
+              </p>
+            </div>
+            <div class="quad-actions">
+              <div class="filter-item">
+                <label for="quadFilterFrom">Dal:</label>
+                <input type="date" id="quadFilterFrom" />
+              </div>
+              <div class="filter-item">
+                <label for="quadFilterTo">Al:</label>
+                <input type="date" id="quadFilterTo" />
+              </div>
+              <div class="filter-item">
+                <label for="inputSogliaGiacenza">Soglia giacenza (gg):</label>
+                <input type="number" id="inputSogliaGiacenza" min="1" max="365" value="5" style="width:62px;" />
+              </div>
+              <button type="button" class="btn btn-sm btn-outline" id="btnExportQuadCsv">📊 Esporta CSV</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnExportQuadPdf">📥 Esporta PDF</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="quadKpiStrip"></div>
+        <div id="quadTablesContainer"></div>
+      </div>
+
+      <!-- SEZIONE RIEPILOGHI E STATISTICHE (3.4) -->
+      <div id="statsSection" class="hidden">
+        <div class="config-card" style="margin-bottom: 12px;">
+          <div class="quad-header-bar">
+            <div>
+              <h2 style="margin:0;">📊 Riepiloghi e Statistiche Molluschi (CDM &amp; CSM)</h2>
+              <p class="muted" style="margin:3px 0 0;">
+                Riepilogo mensile e annuale per specie, percentuale di calo, destinatari e fornitori/zone di produzione (in grammi interi).
+              </p>
+            </div>
+            <div class="quad-actions">
+              <div class="filter-item">
+                <label for="statsFilterFrom">Dal:</label>
+                <input type="date" id="statsFilterFrom" />
+              </div>
+              <div class="filter-item">
+                <label for="statsFilterTo">Al:</label>
+                <input type="date" id="statsFilterTo" />
+              </div>
+              <button type="button" class="btn btn-sm btn-ghost" id="btnClearStatsFilters">✕ Tutto</button>
+              <button type="button" class="btn btn-sm btn-outline" id="btnExportStatsCsv">📊 Esporta CSV</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnExportStatsPdf">📥 Esporta PDF</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="statsExcludedBanner" class="info-banner" style="margin-bottom:10px;"></div>
+        <div class="kpi-strip" id="statsKpiStrip"></div>
+        <div class="config-card" style="margin-bottom:12px;" id="statsSvgContainer"></div>
+        <div id="statsTablesContainer"></div>
+      </div>
+
+      <!-- SEZIONE STATO DEL SISTEMA, VERIFICA INTEGRITÀ E RIPRISTINO GUIDATO (3.7) -->
+      <div id="systemSection" class="hidden">
+        <div class="config-grid">
+          <div class="config-card full-span">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <h2 style="margin:0;">🩺 Stato del Sistema e Diagnostica</h2>
+                <p class="muted" style="margin:3px 0 0;">Informazioni operative sul server locale, percorso archivio, spazio disco e backup automatici.</p>
+              </div>
+              <button type="button" class="btn btn-sm btn-outline" id="btnRefreshSystemStatus">🔄 Aggiorna Stato</button>
+            </div>
+            <div id="systemStatusGrid" class="sys-status-grid" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="config-card full-span">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <h2 style="margin:0;">🔍 Verifica Integrità Archivio e Audit Log</h2>
+                <p class="muted" style="margin:3px 0 0;">
+                  Ricontrolla unicità della numerazione annuale, calcoli in grammi, quadratura delle partite e coerenza tra <code>audit.log</code> e stato attuale delle righe.
+                </p>
+              </div>
+              <button type="button" class="btn btn-primary" id="btnRunIntegrityCheck">🔍 Verifica Integrità Ora</button>
+            </div>
+            <div id="integrityReportBox" style="margin-top:12px;"></div>
+          </div>
+
+          <div class="config-card full-span">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <h2 style="margin:0;">📂 Ripristino Guidato da Backup</h2>
+                <p class="muted" style="margin:3px 0 0;">
+                  Seleziona un backup automatico giornaliero oppure un file <code>.json</code> esterno per vederne l'anteprima prima di confermare. Prima del ripristino viene creato in automatico un backup dello stato attuale.
+                </p>
+              </div>
+              <a href="/api/backup" class="btn btn-sm btn-outline">💾 Scarica Backup Attuale (.json)</a>
+            </div>
+
+            <div class="guided-restore-controls" style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:12px;">
+              <div class="field-group" style="flex:1;min-width:240px;">
+                <label for="guidedBackupSelect">1A. Scegli da cartella <code>data/backup/</code></label>
+                <select id="guidedBackupSelect">
+                  <option value="">— Seleziona un backup salvato —</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-outline" id="btnPreviewSelectedBackup">👁️ Mostra Anteprima</button>
+              <div style="padding:0 6px;color:#64748b;font-weight:600;align-self:center;">oppure</div>
+              <label class="btn btn-outline file-btn">
+                📁 1B. Scegli file .json dal PC...
+                <input type="file" id="guidedBackupFileInput" accept=".json" hidden />
+              </label>
+            </div>
+
+            <div id="backupPreviewBox" class="backup-preview-box hidden" style="margin-top:14px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- SEZIONE IMPOSTAZIONI AZIENDA, FRONTESPIZIO, MULTI-POSTAZIONE, PROFILI STAMPANTE & ANAGRAFICHE (3.1, 3.5, 2.2, 2.4) -->
+      <div id="configSection" class="hidden">
+        <div class="config-grid">
+          <!-- 3.1 Configurazione Azienda e Frontespizio (data/config.json) -->
+          <div class="config-card full-span">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:8px;">
+              <div>
+                <h2 style="margin:0;">🏢 Configurazione Azienda, Sedi e Frontespizio Ufficiale (<code>data/config.json</code>)</h2>
+                <p class="muted" style="margin:3px 0 0;">
+                  Il frontespizio calcola automaticamente <em>"DA PAG. … A PAG. …"</em> e <em>"N° PAGINE"</em> dal volume selezionato. Ogni modifica è validata e tracciata nell'Audit Log.
+                </p>
+              </div>
+              <div style="display:flex;gap:8px;">
+                <button type="button" class="btn btn-sm btn-ghost" id="btnResetHistoricalVet" title="Ripristina la dicitura storica originale del Veterinario Ufficiale">↺ Veterinario Storico</button>
+                <button type="button" class="btn btn-sm btn-success" id="btnSaveCompanyConfig">💾 Salva Impostazioni Azienda</button>
+              </div>
+            </div>
+
+            <div class="setting-row" style="grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));">
+              <div class="field-group">
+                <label>Ragione Sociale *</label>
+                <input type="text" id="cfgRagioneSociale" />
+              </div>
+              <div class="field-group">
+                <label>Sottotitolo / Descrizione</label>
+                <input type="text" id="cfgSottotitolo" />
+              </div>
+              <div class="field-group">
+                <label>Bollo CE (Vincolo fisso non modificabile)</label>
+                <input type="text" value="UE IT/41 CDM" readonly disabled style="background:#f1f5f9;font-weight:700;color:#0c2d48;" />
+              </div>
+            </div>
+
+            <div style="margin:10px 0;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <label style="font-size:11.5px;font-weight:700;color:#334155;">📍 Sedi Aziendali e Recapiti Telefonici</label>
+                <button type="button" class="btn btn-sm btn-outline" id="btnAddSedeRow">➕ Aggiungi Sede</button>
+              </div>
+              <div id="cfgSediContainer"></div>
+            </div>
+
+            <div class="setting-row" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));margin-top:10px;padding-top:10px;border-top:1px dashed #cbd5e1;">
+              <div class="field-group">
+                <label>Veterinario Ufficiale — Qualifica / Visto *</label>
+                <input type="text" id="cfgVetQualifica" placeholder="Es. Visto: Il sostituto Direttore dell'U.O.C. SVET-B" />
+              </div>
+              <div class="field-group">
+                <label>Ente / Azienda ULSS</label>
+                <input type="text" id="cfgVetEnte" placeholder="Es. AULSS 3 SERENISSIMA" />
+              </div>
+              <div class="field-group">
+                <label>Nome e Titolo Veterinario Ufficiale *</label>
+                <input type="text" id="cfgVetNome" placeholder="Es. Dott. Dario Pandolfo" />
+              </div>
+            </div>
+
+            <div class="pdf-settings-columns" style="margin-top:10px;">
+              <div class="pdf-setting-box">
+                <h3>📗 Parametri Volumi — Registro CDM (Mod. 1129)</h3>
+                <div class="setting-row" style="grid-template-columns:1fr 1fr 1fr;">
+                  <div class="field-group">
+                    <label>N° Registro</label>
+                    <input type="number" min="1" id="cfgCdmNumReg" />
+                  </div>
+                  <div class="field-group">
+                    <label>Anno Apertura</label>
+                    <input type="number" min="2000" max="2100" id="cfgCdmAnno" />
+                  </div>
+                  <div class="field-group">
+                    <label>Pagine / Volume</label>
+                    <input type="number" min="1" max="2000" id="cfgCdmPagine" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label>Numerazione pagine al cambio volume</label>
+                  <select id="cfgCdmModoPagine">
+                    <option value="riparti_da_1">Riparti da Pag. 1 ad ogni nuovo volume (es. 1–100)</option>
+                    <option value="continua">Continua dal volume precedente (es. 101–200)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="pdf-setting-box">
+                <h3>📘 Parametri Volumi — Registro CSM (Mod. 0276)</h3>
+                <div class="setting-row" style="grid-template-columns:1fr 1fr 1fr;">
+                  <div class="field-group">
+                    <label>N° Registro</label>
+                    <input type="number" min="1" id="cfgCsmNumReg" />
+                  </div>
+                  <div class="field-group">
+                    <label>Anno Apertura</label>
+                    <input type="number" min="2000" max="2100" id="cfgCsmAnno" />
+                  </div>
+                  <div class="field-group">
+                    <label>Pagine / Volume</label>
+                    <input type="number" min="1" max="2000" id="cfgCsmPagine" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label>Numerazione pagine al cambio volume</label>
+                  <select id="cfgCsmModoPagine">
+                    <option value="riparti_da_1">Riparti da Pag. 1 ad ogni nuovo volume (es. 1–100)</option>
+                    <option value="continua">Continua dal volume precedente (es. 101–200)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <div id="cfgValidationFeedback" class="field-msg error hidden" style="margin-top:8px;"></div>
+          </div>
+
+          <!-- 3.5 Multi-Postazione LAN, Sicurezza, Utenti e Postazione di Stampa Locale -->
+          <div class="config-card full-span">
+            <h2>🌐 Modalità Multi-Postazione LAN, Utenti &amp; Stampante di Postazione</h2>
+            <p class="muted">
+              Per impostazione predefinita il server è raggiungibile <strong>solo in locale (<code>127.0.0.1</code>)</strong>. L'accesso in rete LAN è un'opzione esplicita salvata in <code>data/config.json</code> (applicata al riavvio del server) e richiede almeno un utente Amministratore.
+            </p>
+
+            <div class="pdf-settings-columns">
+              <div class="pdf-setting-box">
+                <h3>🖥️ Questa Postazione (Profili Stampante Locali)</h3>
+                <p class="muted" style="margin-bottom:8px;">Ogni PC/browser può scegliere il proprio profilo di calibrazione stampante senza modificare le altre postazioni.</p>
+                <div class="setting-row" style="grid-template-columns:1fr 1fr 1fr;">
+                  <div class="field-group">
+                    <label>Nome Postazione</label>
+                    <input type="text" id="localWorkstationName" placeholder="Es. PC Ufficio CDM" />
+                  </div>
+                  <div class="field-group">
+                    <label>Stampante locale CDM</label>
+                    <select id="localPrinterCdm"></select>
+                  </div>
+                  <div class="field-group">
+                    <label>Stampante locale CSM</label>
+                    <select id="localPrinterCsm"></select>
+                  </div>
+                </div>
+
+                <h3 style="margin-top:12px;">🔒 Rete LAN e Autenticazione (Server)</h3>
+                <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="cfgReteAbilitaLan" />
+                    <span><strong>Esponi server sulla rete LAN aziendale</strong> (richiede riavvio del server e login obbligatorio)</span>
+                  </label>
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="cfgReteAuth" />
+                    <span>Richiedi autenticazione con username, password e ruolo anche in locale</span>
+                  </label>
+                </div>
+                <div class="setting-row" style="grid-template-columns:1fr 1fr 1fr;">
+                  <div class="field-group">
+                    <label>Bind IP LAN</label>
+                    <input type="text" id="cfgReteBindHost" placeholder="0.0.0.0" />
+                  </div>
+                  <div class="field-group">
+                    <label>Porta Preferita</label>
+                    <input type="number" id="cfgRetePorta" min="1024" max="65535" />
+                  </div>
+                  <div class="field-group">
+                    <label>Durata Sessione (ore)</label>
+                    <input type="number" id="cfgReteOreSessione" min="1" max="168" />
+                  </div>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" id="btnSaveNetworkConfig">💾 Salva Opzioni Rete in config.json</button>
+              </div>
+
+              <div class="pdf-setting-box">
+                <h3>👥 Utenti e Ruoli Operatori</h3>
+                <div class="add-item-row" style="flex-wrap:wrap;">
+                  <input type="text" id="newUserUsername" placeholder="Username (es. mario)" style="min-width:110px;" />
+                  <input type="text" id="newUserFullName" placeholder="Nome e cognome" style="min-width:130px;" />
+                  <select id="newUserRole" style="padding:5px;border-radius:6px;border:1px solid #cbd5e1;">
+                    <option value="admin">Amministratore</option>
+                    <option value="operatore_cdm">Operatore CDM</option>
+                    <option value="operatore_csm">Operatore CSM</option>
+                    <option value="sola_lettura">Sola Lettura</option>
+                  </select>
+                  <input type="password" id="newUserPassword" placeholder="Password (min. 8 car.)" style="min-width:135px;" />
+                  <button type="button" class="btn btn-sm btn-primary" id="btnCreateUser">➕ Crea Utente</button>
+                </div>
+                <div id="usersManageList" style="max-height:195px;overflow-y:auto;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="config-card full-span">
+            <h2>🛡️ Regole di Validazione e Controllo Operativo</h2>
+            <div style="display:flex;gap:24px;flex-wrap:wrap;align-items:center;margin-top:8px;">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="chkConsentiDateFuture" />
+                <span>Consenti inserimento di date future rispetto a oggi (eccezione operativa)</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Profili di calibrazione stampante (2.2) -->
+          <div class="config-card full-span">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+              <div>
+                <h2 style="margin:0;">📐 Profili di Calibrazione Stampante (Offset mm, Scala e Formato)</h2>
+                <p class="muted" style="margin:3px 0 0;">Salva i parametri per ogni stampante aziendale (es. "HP Ufficio A3", "Epson Filiale") e stampa il foglio millimetrico di prova.</p>
+              </div>
+              <div style="display:flex;gap:8px;">
+                <a href="/api/pdf/calibrazione?formatoCarta=a3" target="_blank" class="btn btn-sm btn-outline">📐 Foglio Calibrazione A3</a>
+                <a href="/api/pdf/calibrazione?formatoCarta=a4" target="_blank" class="btn btn-sm btn-outline">📐 Foglio Calibrazione A4</a>
+              </div>
+            </div>
+            <div class="add-item-row" style="margin-top:10px;flex-wrap:wrap;">
+              <input type="text" id="profNome" placeholder="Nome profilo (es. HP Ufficio A3)" style="min-width:190px;" />
+              <select id="profFormato" style="width:95px;">
+                <option value="a3">Carta A3</option>
+                <option value="a4">Carta A4</option>
+              </select>
+              <input type="number" id="profOffsetX" step="0.5" value="0" placeholder="Offset X mm" style="width:95px;" title="Offset X in mm" />
+              <input type="number" id="profOffsetY" step="0.5" value="0" placeholder="Offset Y mm" style="width:95px;" title="Offset Y in mm" />
+              <input type="number" id="profScala" step="0.1" value="100" min="80" max="120" placeholder="Scala %" style="width:90px;" title="Scala %" />
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddPrinterProfile">➕ Salva Profilo</button>
+            </div>
+            <div id="printerProfilesList" style="margin-top:10px;"></div>
+          </div>
+
+          <div class="config-card full-span">
+            <h2>🖨️ Impostazioni Modello e Stampa PDF</h2>
+            <p class="muted">Personalizza il formato predefinito e il profilo stampante per il registro CDM e il registro CSM (31 righe per foglio).</p>
+            <div class="info-banner" style="margin-bottom:10px;background:#eff6ff;border-color:#93c5fd;color:#1e3a8a;">
+              📌 <strong>Promemoria futura revisione grafica Clodia Print (CDM &amp; CSM):</strong>
+              i tracciati di stampa PDF sono attualmente mantenuti invariati per coincidere con i fogli cartacei prestampati in uso
+              (nel CDM la vendita diretta stampa <em>DDT / FT</em> in col. <strong>"DdR Sigla"</strong>, il numero documento in col. <strong>"DdR n°"</strong> e il cliente in col. <strong>"Note"</strong>).
+              Quando verrà aggiornata la stampa tipografica da Clodia Print, in <em>"Dati particolareggiati sulle spedizioni"</em> andrà inserita la colonna dedicata al <strong>N° documento di nostra vendita (DdT / Fattura)</strong> e <strong>Destinatario</strong> (rimuovendo <em>"Al CDM n°"</em>). Tutti i dati strutturati delle vendite dirette sono già salvati nell’archivio.
+            </div>
+            <div class="pdf-settings-columns">
+              <div class="pdf-setting-box" id="pdfSettingsCdm"></div>
+              <div class="pdf-setting-box" id="pdfSettingsCsm"></div>
+            </div>
+          </div>
+
+          <!-- Anagrafica Specie (2.4) -->
+          <div class="config-card">
+            <h2>🦪 Anagrafica Specie Frutti di Mare</h2>
+            <p class="muted">Le voci già usate nelle registrazioni non sono eliminabili, ma possono essere disattivate.</p>
+            <div class="add-item-row">
+              <input type="text" id="newSpecieInput" placeholder="Es. Fasolari reali..." />
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddSpecie">Aggiungi</button>
+            </div>
+            <ul class="tag-list" id="specieManageList"></ul>
+          </div>
+
+          <!-- Anagrafica Destinatari con indirizzo (2.4) -->
+          <div class="config-card">
+            <h2>🚚 Anagrafica Destinatari con Indirizzo (CSM)</h2>
+            <p class="muted">Ragione sociale/filiale e relativo indirizzo proposti in autocompletamento nel CSM.</p>
+            <div class="add-item-row" style="flex-wrap:wrap;">
+              <input type="text" id="newDestNomeInput" placeholder="Ragione sociale / Filiale..." style="flex:1;min-width:140px;" />
+              <input type="text" id="newDestIndInput" placeholder="Indirizzo / Mercato..." style="flex:1;min-width:140px;" />
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddDest">Aggiungi</button>
+            </div>
+            <ul class="tag-list" id="destManageList"></ul>
+          </div>
+
+          <!-- Anagrafica Fornitori / Zone di Produzione (2.4) -->
+          <div class="config-card">
+            <h2>🌊 Fornitori e Zone di Produzione (CDM)</h2>
+            <p class="muted">Zone di raccolta con eventuale classe sanitaria predefinita (A / B / C).</p>
+            <div class="add-item-row" style="flex-wrap:wrap;">
+              <input type="text" id="newZonaFornInput" placeholder="Fornitore (opz.)..." style="width:130px;" />
+              <input type="text" id="newZonaNomeInput" placeholder="Zona (es. Laguna di Chioggia)..." style="flex:1;min-width:140px;" />
+              <select id="newZonaClasseInput" style="width:74px;">
+                <option value="">Cl. —</option>
+                <option value="A">Cl. A</option>
+                <option value="B">Cl. B</option>
+                <option value="C">Cl. C</option>
+              </select>
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddZona">Aggiungi</button>
+            </div>
+            <ul class="tag-list" id="zoneManageList"></ul>
+          </div>
+
+          <!-- Anagrafica Sigle DdR (2.4) -->
+          <div class="config-card">
+            <h2>🏷️ Sigle DdR (Documento di Registrazione)</h2>
+            <p class="muted">Sigle proposte nei campi DdR Ingresso e DdR Uscita.</p>
+            <div class="add-item-row" style="flex-wrap:wrap;">
+              <input type="text" id="newSiglaCodeInput" placeholder="Sigla (es. VE)" style="width:85px;" />
+              <input type="text" id="newSiglaDescInput" placeholder="Descrizione..." style="flex:1;min-width:130px;" />
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddSigla">Aggiungi</button>
+            </div>
+            <ul class="tag-list" id="sigleManageList"></ul>
+          </div>
+
+          <div class="config-card full-span">
+            <h2>💾 Archivio Dati, Backup e Modelli Originali</h2>
+            <div class="backup-bar">
+              <a href="/api/backup" class="btn btn-outline">💾 Scarica Backup Completo (.json)</a>
+              <label class="btn btn-outline file-btn">
+                📂 Ripristina da Backup (.json)
+                <input type="file" id="importBackupInput" accept=".json" hidden />
+              </label>
+              <a href="/modelli/cdm.pdf" target="_blank" class="btn btn-ghost">📄 Vedi Bozza Originale CDM</a>
+              <a href="/modelli/csm.pdf" target="_blank" class="btn btn-ghost">📄 Vedi Bozza Originale CSM</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ANTEPRIMA PDF LIVE -->
+    <aside class="preview-pane" id="previewPane">
+      <div class="preview-header">
+        <div>
+          <strong id="previewTitle">Anteprima PDF — Registro CDM</strong>
+          <small id="previewSubtitle">Aggiornamento automatico su modello ufficiale</small>
+        </div>
+        <div class="preview-controls">
+          <select id="quickProfileSelect" title="Profilo di calibrazione stampante"></select>
+          <select id="quickLayoutSelect" title="Formato PDF">
+            <option value="modulo_a3">Modulo Pulito A3 (420×297mm)</option>
+            <option value="modulo_a4">Modulo Pulito A4 (297×210mm)</option>
+            <option value="bozza_originale">Bozza Originale Clodia Print</option>
+            <option value="solo_dati_a3">Solo Testo (Carta Prestampata A3)</option>
+          </select>
+          <label class="checkbox-inline">
+            <input type="checkbox" id="quickCoverToggle" checked />
+            <span>Frontespizio</span>
+          </label>
+          <button class="btn btn-sm btn-outline" id="btnRefreshPreview" title="Aggiorna anteprima">🔄</button>
+          <button class="btn btn-sm btn-ghost" id="btnClosePreview" title="Chiudi pannello anteprima">✕</button>
+        </div>
+      </div>
+      <div id="pdfTruncationBanner" class="truncation-banner hidden"></div>
+      <iframe id="pdfPreviewFrame" title="Anteprima PDF Registro"></iframe>
+    </aside>
+  </main>
+
+  <!-- MODALE STAMPA SU REGISTRO UFFICIALE (2.1 + 2.2 + 2.6 + Blocco modifiche) -->
+  <div id="modalIncrementalPrint" class="modal-backdrop hidden">
+    <div class="modal-box modal-wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <h3 style="margin:0;" id="incPrintTitle">🖨️ Stampa su Registro Ufficiale</h3>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnCloseIncPrint">✕ Chiudi</button>
+      </div>
+      <p class="muted" style="margin:0 0 8px;">
+        Una volta confermata la stampa su registro ufficiale, le righe stampate vengono <strong>bloccate contro modifiche ed eliminazioni</strong> (sbloccabili solo tramite opzione <em>Forzatura</em>).
+      </p>
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+        <label style="font-size:12px;font-weight:600;">Modalità Stampa Ufficiale:</label>
+        <select id="incLayoutModeSelect" style="padding:5px 8px;border-radius:6px;border:1px solid #cbd5e1;font-weight:600;">
+          <option value="solo_dati_a3">Solo Testo su Foglio Prestampato A3 (righe nuove al rigo esatto)</option>
+          <option value="modulo_a3">Modulo Ufficiale Completo A3 (420×297mm)</option>
+          <option value="modulo_a4">Modulo Ufficiale Completo A4 (297×210mm)</option>
+        </select>
+        <label style="font-size:12px;font-weight:600;">Profilo Stampante:</label>
+        <select id="incProfileSelect" style="padding:5px 8px;border-radius:6px;border:1px solid #cbd5e1;"></select>
+        <a id="incCalibLink" href="/api/pdf/calibrazione?formatoCarta=a3" target="_blank" class="btn btn-sm btn-ghost">📐 Pagina Calibrazione</a>
+      </div>
+      <div id="incTruncationAlert" class="field-msg warn hidden" style="margin-bottom:8px;padding:8px;background:#fffbeb;border:1px solid #f59e0b;border-radius:6px;"></div>
+      <div id="incPlanSummary" style="margin-bottom:10px;max-height:140px;overflow-y:auto;border:1px solid #e2e8f0;border-radius:6px;padding:8px;font-size:12px;"></div>
+      <div style="height:280px;border:1px solid #cbd5e1;border-radius:6px;overflow:hidden;margin-bottom:10px;">
+        <iframe id="incPreviewFrame" style="width:100%;height:100%;border:none;" title="Anteprima Registro Ufficiale"></iframe>
+      </div>
+      <div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;">
+        <button type="button" class="btn btn-primary" id="btnDownloadIncrementalPdf">
+          📥 1. Scarica / Stampa PDF Registro Ufficiale
+        </button>
+        <button type="button" class="btn btn-success" id="btnConfirmPrintedOk">
+          ✅ 2. Conferma Stampa su Registro Ufficiale (Blocca modifiche)
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODALE STORNO / ANNULLAMENTO RIGA (1.3) -->
+  <div id="modalStorno" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>🚫 Annullamento / Storno Registrazione</h3>
+      <p id="stornoRowDesc" class="muted"></p>
+      <form id="formStorno">
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="stornoOperatore">Operatore responsabile *</label>
+          <input type="text" id="stornoOperatore" list="datalistOperatori" required placeholder="Nome e cognome operatore" />
+        </div>
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="stornoMotivo">Motivo obbligatorio dell'annullamento *</label>
+          <input type="text" id="stornoMotivo" required minlength="3" placeholder="Es. Errore digitazione peso / DdR errato" />
+        </div>
+        <label class="checkbox-inline" style="margin-bottom:14px;display:flex;">
+          <input type="checkbox" id="stornoCreaRettifica" />
+          <span>Crea subito una nuova riga sostitutiva collegata (rettifica)</span>
+        </label>
+        <div id="stornoErrorMsg" class="field-msg error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="btnCancelStorno">Annulla</button>
+          <button type="submit" class="btn btn-danger-solid">Conferma Storno</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODALE CONFERMA SUPERAMENTO GIACENZA (1.4) -->
+  <div id="modalForzaGiacenza" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>⚠️ Attenzione: Superamento Giacenza Partita CDM</h3>
+      <p id="forzaGiacenzaDesc" style="font-weight:600;color:#991b1b;"></p>
+      <p class="muted">
+        Per procedere comunque è richiesta una conferma esplicita con motivazione, che verrà registrata nel registro di audit.
+      </p>
+      <form id="formForzaGiacenza">
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="forzaOperatore">Operatore *</label>
+          <input type="text" id="forzaOperatore" list="datalistOperatori" required placeholder="Nome operatore" />
+        </div>
+        <div class="field-group" style="margin-bottom:12px;">
+          <label for="forzaMotivo">Motivo del superamento giacenza *</label>
+          <input type="text" id="forzaMotivo" required minlength="3" placeholder="Es. Tolleranza pesatura post-sgocciolatura" />
+        </div>
+        <div id="forzaErrorMsg" class="field-msg error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="btnCancelForza">Annulla operazione</button>
+          <button type="submit" class="btn btn-primary">Conferma e registra nell'Audit</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODALE VISUALIZZAZIONE AUDIT LOG (1.3) -->
+  <div id="modalAudit" class="modal-backdrop hidden">
+    <div class="modal-box modal-wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h3 style="margin:0;">📜 Registro Audit Immutabile (Ultime operazioni)</h3>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnCloseAudit">✕ Chiudi</button>
+      </div>
+      <div class="audit-list-wrap" id="auditListWrap"></div>
+    </div>
+  </div>
+
+  <!-- MODALE STORIA DI UNA PARTITA CDM (3.3) -->
+  <div id="modalPartitaHistory" class="modal-backdrop hidden">
+    <div class="modal-box modal-wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:10px;">
+        <h3 style="margin:0;">🕒 Storia Completa di una Partita CDM</h3>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnClosePartitaHistory">✕ Chiudi</button>
+      </div>
+      <form id="formSearchPartitaHistory" style="display:flex;gap:8px;margin-bottom:12px;align-items:center;flex-wrap:wrap;">
+        <label for="historyPartitaInput" style="font-weight:600;font-size:12.5px;">Numero Partita CDM:</label>
+        <input
+          type="text"
+          id="historyPartitaInput"
+          list="datalistPartiteCdm"
+          placeholder="Es. 001/26"
+          style="padding:6px 10px;border:1px solid #cbd5e1;border-radius:6px;width:150px;font-weight:700;"
+        />
+        <button type="submit" class="btn btn-sm btn-primary">🔍 Mostra Storia</button>
+      </form>
+      <div id="partitaHistoryBody" class="audit-list-wrap" style="padding:12px;"></div>
+    </div>
+  </div>
+
+  <!-- MODALE CHIUSURA E APERTURA NUOVO VOLUME (3.2) -->
+  <div id="modalRolloverVolume" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3 id="rolloverModalTitle">📕 Chiusura Volume e Apertura Nuovo Volume</h3>
+      <p id="rolloverModalDesc" class="muted"></p>
+      <form id="formRolloverVolume">
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="rolloverModeSelect">Numerazione pagine del nuovo volume</label>
+          <select id="rolloverModeSelect">
+            <option value="riparti_da_1">Riparti da Pag. 1 (es. Pag. 1 – 100)</option>
+            <option value="continua">Continua dal volume precedente (es. Pag. 101 – 200)</option>
+          </select>
+        </div>
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="rolloverPagesCount">Numero di pagine del nuovo volume</label>
+          <input type="number" id="rolloverPagesCount" min="1" max="2000" value="100" required />
+        </div>
+        <div id="rolloverPreviewBadge" class="info-banner" style="margin-bottom:10px;"></div>
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="rolloverNoteInput">Nota di chiusura (opzionale)</label>
+          <input type="text" id="rolloverNoteInput" placeholder="Es. Fine registro cartaceo vidimato..." />
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="btnCancelRollover">Annulla</button>
+          <button type="submit" class="btn btn-primary">✅ Chiudi Volume Attuale e Apri il Nuovo</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODALE LOGIN / CONFIGURAZIONE PRIMO ADMIN MULTI-POSTAZIONE (3.5) -->
+  <div id="modalAuthLogin" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3 id="authModalTitle">🔐 Accesso Registri C.L.A.M. Soc. Coop.</h3>
+      <p id="authModalDesc" class="muted">Inserisci le tue credenziali operatore per accedere ai registri.</p>
+      <form id="formAuthLogin">
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="authUsernameInput">Username *</label>
+          <input type="text" id="authUsernameInput" required autocomplete="username" placeholder="Es. admin" />
+        </div>
+        <div class="field-group hidden" id="authFullNameGroup" style="margin-bottom:10px;">
+          <label for="authFullNameInput">Nome e Cognome Amministratore *</label>
+          <input type="text" id="authFullNameInput" placeholder="Es. Mario Rossi" />
+        </div>
+        <div class="field-group" style="margin-bottom:12px;">
+          <label for="authPasswordInput">Password *</label>
+          <input type="password" id="authPasswordInput" required autocomplete="current-password" placeholder="Password..." />
+        </div>
+        <div id="authErrorMsg" class="field-msg error hidden"></div>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary" id="btnSubmitAuth">Accedi</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODALE SBLOCCO "FORZATURA" RIGHE GIÀ STAMPATE SU REGISTRO UFFICIALE -->
+  <div id="modalForzaturaClam" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>🔓 Forzatura Modifica Registro Ufficiale</h3>
+      <p id="forzaturaRowDesc" class="muted"></p>
+      <p class="muted" style="margin-top:4px;">
+        Questa riga risulta già <strong>stampata su registro ufficiale</strong>. Inserisci la password di forzatura per abilitare modifica, sostituzione o eliminazione (operazione tracciata nell’Audit Log).
+      </p>
+      <form id="formForzaturaClam">
+        <div class="field-group" style="margin-bottom:12px;">
+          <label for="forzaturaPasswordInput">Password di Forzatura *</label>
+          <input
+            type="password"
+            id="forzaturaPasswordInput"
+            required
+            autocomplete="off"
+            placeholder="Inserisci password di forzatura..."
+          />
+        </div>
+        <div id="forzaturaErrorMsg" class="field-msg error hidden"></div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="btnCancelForzaturaClam">Annulla</button>
+          <button type="submit" class="btn btn-primary">🔓 Sblocca Riga con Forzatura</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODALE AVVISO LOTTO / PARTITA GIÀ STAMPATO SU REGISTRO UFFICIALE -->
+  <div id="modalConfirmPrintedLotto" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>⚠️ Registro Già Stampato su Registro Ufficiale</h3>
+      <p id="confirmPrintedLottoDesc" style="font-weight:600;color:#92400e;"></p>
+      <p class="muted">
+        Confermando con <strong>Sì</strong>, la nuova riga verrà aggiunta e accodata alle righe con lo stesso numero di Lotto / Partita.
+      </p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" id="btnCancelPrintedLotto">No, annulla</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmPrintedLottoYes">✅ Sì, stampa / aggiungi comunque</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODALE SCARICHI MULTIPLI VENDITA DIRETTA (DDT / FATTURA) SU PARTITA CDM -->
+  <div id="modalVenditeCdm" class="modal-backdrop hidden">
+    <div class="modal-box modal-wide">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;">
+        <h3 style="margin:0;" id="venditeCdmTitle">🧾 Scarichi Vendita Diretta (DdT / Fattura) — Partita CDM</h3>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnCloseVenditeCdm">✕ Chiudi</button>
+      </div>
+      <div class="info-banner" style="margin-bottom:10px;font-size:11.5px;">
+        🖨️ <strong>Colonne stampa foglio prestampato Clodia Print (invariato):</strong>
+        Tipo documento (<code>DDT</code> o <code>FT</code>) → col. <strong>"DdR Sigla"</strong> •
+        N° Documento → col. <strong>"DdR n°"</strong> •
+        Destinatario ed eventuali scarichi multipli → col. <strong>"Note"</strong>.
+        <em>(La merce può uscire dal CDM per vendita diretta o verso il CSM — mai da CSM a CDM).</em>
+      </div>
+      <div id="venditeCdmKpiBar" class="kpi-strip" style="margin-bottom:10px;"></div>
+
+      <form id="formAddVenditaCdm" style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:10px;margin-bottom:12px;">
+        <div style="font-weight:700;font-size:12px;color:#0c2d48;margin-bottom:8px;">➕ Registra Nuovo Scarico di Vendita Diretta (DdT o Fattura)</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:8px;align-items:end;">
+          <div class="field-group">
+            <label for="saleTipoDoc">Tipo Documento *</label>
+            <select id="saleTipoDoc">
+              <option value="DDT">DdT (stampa "DDT")</option>
+              <option value="FATTURA">Fattura (stampa "FT")</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="saleNumDoc">N° DdT / Fattura *</label>
+            <input type="text" id="saleNumDoc" required placeholder="Es. 1824" />
+          </div>
+          <div class="field-group">
+            <label for="saleData">Data Uscita *</label>
+            <input type="date" id="saleData" required />
+          </div>
+          <div class="field-group">
+            <label for="saleQuantita">Quantità Venduta Kg *</label>
+            <input type="text" id="saleQuantita" required placeholder="Es. 400" />
+          </div>
+          <div class="field-group" style="grid-column:span 2;">
+            <label for="saleDestinatario">Destinatario / Cliente (stampa in col. Note)</label>
+            <input type="text" id="saleDestinatario" list="datalistDestinatari" placeholder="Ragione sociale cliente o mercato..." />
+          </div>
+        </div>
+        <div id="saleErrorMsg" class="field-msg error hidden" style="margin-top:6px;"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+          <button type="submit" class="btn btn-sm btn-success">🧾 Registra Vendita Diretta</button>
+        </div>
+      </form>
+
+      <h4 style="margin:0 0 6px;font-size:12.5px;color:#0c2d48;">Elenco Uscite Registrate su questa Partita / Lotto CDM</h4>
+      <div id="venditeCdmListWrap" class="audit-list-wrap" style="max-height:220px;padding:8px;"></div>
+    </div>
+  </div>
+
+  <!-- Datalists -->
+  <datalist id="datalistSpecie"></datalist>
+  <datalist id="datalistDestinatari"></datalist>
+  <datalist id="datalistDurate"></datalist>
+  <datalist id="datalistPartiteCdm"></datalist>
+  <datalist id="datalistOperatori"></datalist>
+  <datalist id="datalistZone"></datalist>
+  <datalist id="datalistSigleDdr"></datalist>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

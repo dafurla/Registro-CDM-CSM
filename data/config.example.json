@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "bolloCe": "UE IT/41 CDM",
+  "azienda": {
+    "ragioneSociale": "C.L.A.M. Soc. Coop.",
+    "sottotitolo": "Cooperativa Lagunare Allevatori Molluschi",
+    "sedi": [
+      {
+        "nome": "Sede Principale CDM / CSM",
+        "indirizzo": "30015 Chioggia (VE) - Località Saloni, 60",
+        "telefono": "041 5500100",
+        "fax": "041 5506648"
+      },
+      {
+        "nome": "Mercato Ittico Chioggia",
+        "indirizzo": "Mercato Ittico all'ingrosso Chioggia - Box 32",
+        "telefono": "041 5500166",
+        "fax": ""
+      },
+      {
+        "nome": "Filiale di Vicenza",
+        "indirizzo": "c/o Mercato Ortofrutticolo - Vicenza",
+        "telefono": "0444 962562",
+        "fax": ""
+      },
+      {
+        "nome": "Filiale di Bologna",
+        "indirizzo": "Via P. Canali, 1 - Bologna",
+        "telefono": "051 2863551",
+        "fax": ""
+      }
+    ]
+  },
+  "veterinario": {
+    "qualifica": "Visto: Il sostituto Direttore dell'U.O.C. SVET-B",
+    "ente": "AULSS 3 SERENISSIMA",
+    "nome": "Dott. Dario Pandolfo"
+  },
+  "registri": {
+    "cdm": {
+      "numeroRegistro": 1,
+      "annoApertura": 2026,
+      "paginePerVolume": 100,
+      "numerazioneNuovoVolume": "riparti_da_1"
+    },
+    "csm": {
+      "numeroRegistro": 1,
+      "annoApertura": 2026,
+      "paginePerVolume": 100,
+      "numerazioneNuovoVolume": "riparti_da_1"
+    }
+  },
+  "rete": {
+    "abilitaLan": false,
+    "lanBindHost": "0.0.0.0",
+    "portaPreferita": 3456,
+    "richiediAutenticazione": false,
+    "sessioneDurataOre": 12,
+    "https": {
+      "abilitato": false,
+      "certPath": "",
+      "keyPath": ""
+    }
+  }
+}

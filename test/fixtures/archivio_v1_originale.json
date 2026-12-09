@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-30T09:14:08.982Z",
+  "specie": [
+    "Vongole Veraci",
+    "Vongole",
+    "Cozze",
+    "Fasolari",
+    "Ostriche",
+    "Tartufi",
+    "Ricci",
+    "Cannelli",
+    "Bulli",
+    "Capesante",
+    "Canestrelli",
+    "Cuori",
+    "Telline",
+    "Lumache di mare"
+  ],
+  "destinatari": [
+    "Mercato Ittico Chioggia - Box 32",
+    "Filiale di Vicenza c/o Mercato Ortofrutticolo",
+    "Filiale di Bologna - Via P. Canali, 1"
+  ],
+  "duratePredefinite": [
+    "12 ore",
+    "18 ore",
+    "24 ore",
+    "36 ore",
+    "48 ore"
+  ],
+  "settings": {
+    "cdm": {
+      "layoutMode": "modulo_a4",
+      "includeCover": false,
+      "daPag": "1",
+      "aPag": "100",
+      "startPageNumber": 1,
+      "showPageNumbers": true,
+      "minTablePages": 1,
+      "offsetMmX": 0,
+      "offsetMmY": 0,
+      "textColor": "black",
+      "defaultAlCsm": "IT 41",
+      "defaultDdrUscitaSigla": "CL"
+    },
+    "csm": {
+      "layoutMode": "modulo_a4",
+      "includeCover": true,
+      "daPag": "1",
+      "aPag": "100",
+      "startPageNumber": 1,
+      "showPageNumbers": true,
+      "minTablePages": 1,
+      "offsetMmX": 0,
+      "offsetMmY": 0,
+      "textColor": "black"
+    }
+  },
+  "cdmRows": [
+    {
+      "id": "18b8d212-075f-4c4b-8014-43b8c8c6451e",
+      "partita": "001/26",
+      "data": "2026-11-30",
+      "ddtIngresso": "412",
+      "ddrIngressoSigla": "VE",
+      "ddrIngressoNum": "1084",
+      "specie": "Vongole Veraci",
+      "quantitaIngresso": "1200",
+      "numVasche": "1-2",
+      "durataDepurazione": "18 ore",
+      "caliMorie": "35",
+      "quantitaUscita": "1165",
+      "alCsmNum": "IT 41",
+      "alCdmNum": "",
+      "ddrUscitaSigla": "CL",
+      "ddrUscitaNum": "501",
+      "note": "Laguna di Chioggia - Zona B"
+    },
+    {
+      "id": "aa02c7dd-b209-43fa-9008-df7684212627",
+      "partita": "002/26",
+      "data": "2026-11-30",
+      "ddtIngresso": "415",
+      "ddrIngressoSigla": "VE",
+      "ddrIngressoNum": "1089",
+      "specie": "Cozze",
+      "quantitaIngresso": "2500",
+      "numVasche": "3-4-5",
+      "durataDepurazione": "12 ore",
+      "caliMorie": "80",
+      "quantitaUscita": "2420",
+      "alCsmNum": "IT 41",
+      "alCdmNum": "",
+      "ddrUscitaSigla": "CL",
+      "ddrUscitaNum": "502",
+      "note": "Allevamento Adriatico"
+    },
+    {
+      "id": "04def8c7-c9e8-49bb-bac6-48fccc3054d0",
+      "partita": "003/26",
+      "data": "2026-11-30",
+      "ddtIngresso": "",
+      "ddrIngressoSigla": "VE",
+      "ddrIngressoNum": "1095",
+      "specie": "Fasolari",
+      "quantitaIngresso": "450,5",
+      "numVasche": "6",
+      "durataDepurazione": "24 ore",
+      "caliMorie": "12,5",
+      "quantitaUscita": "438",
+      "alCsmNum": "IT 41",
+      "alCdmNum": "",
+      "ddrUscitaSigla": "CL",
+      "ddrUscitaNum": "503",
+      "note": "Controllo sanitario regolare"
+    }
+  ],
+  "csmRows": [
+    {
+      "id": "1284dbc0-c5ad-4451-8020-3cb90c4ec937",
+      "partita": "B60001",
+      "data": "2026-11-30",
+      "ddtIngresso": "12",
+      "ddrIngressoSigla": "",
+      "ddrIngressoNum": "12/24",
+      "partitaCdm": "B60001",
+      "specie": "Vongole Veraci",
+      "quantitaIngresso": "100",
+      "caliMorie": "",
+      "pesoConfezionato": "100",
+      "ddtUscita": "",
+      "destinatario": "",
+      "note": ""
+    }
+  ]
+}

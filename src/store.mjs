@@ -1,0 +1,651 @@
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { AsyncLocalStorage } from 'async_hooks';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const DEFAULT_DATA_DIR = path.resolve(__dirname, '..', 'data');
+export const MAX_DAILY_BACKUPS = 30;
+
+let tmpCounter = 0;
+const storeLocks = new Map();
+const lockContext = new AsyncLocalStorage();
+
+const DEFAULT_SPECIE = [
+  'Vongole Veraci',
+  'Vongole',
+  'Cozze',
+  'Fasolari',
+  'Ostriche',
+  'Tartufi',
+  'Ricci',
+  'Cannelli',
+  'Bulli',
+  'Capesante',
+  'Canestrelli',
+  'Cuori',
+  'Telline',
+  'Lumache di mare',
+];
+
+const DEFAULT_DESTINATARI = [
+  'Mercato Ittico Chioggia - Box 32',
+  'Filiale di Vicenza c/o Mercato Ortofrutticolo',
+  'Filiale di Bologna - Via P. Canali, 1',
+];
+
+export const DEFAULT_PROFILI_STAMPANTE = [
+  {
+    id: 'std-a3',
+    nome: 'Standard A3 (0 mm, 100%)',
+    formatoCarta: 'a3',
+    offsetMmX: 0,
+    offsetMmY: 0,
+    scalaPercent: 100,
+  },
+  {
+    id: 'std-a4',
+    nome: 'Standard A4 (0 mm, 100%)',
+    formatoCarta: 'a4',
+    offsetMmX: 0,
+    offsetMmY: 0,
+    scalaPercent: 100,
+  },
+];
+
+export const DEFAULT_FORNITORI_ZONE = [
+  { id: 'fz-1', fornitore: 'C.L.A.M. Soc. Coop.', zona: 'Laguna di Chioggia', classePredefinita: 'B', attivo: true },
+  { id: 'fz-2', fornitore: 'Produttori Adriatico', zona: 'Adriatico Settentrionale', classePredefinita: 'A', attivo: true },
+  { id: 'fz-3', fornitore: 'Consorzio Delta', zona: 'Sacca di Scardovari', classePredefinita: 'B', attivo: true },
+];
+
+export const DEFAULT_SIGLE_DDR = [
+  { id: 'sig-ddt', sigla: 'DDT', descrizione: 'Vendita diretta con Documento di Trasporto (DdT)', attivo: true },
+  { id: 'sig-ft', sigla: 'FT', descrizione: 'Vendita diretta con Fattura accompagnatoria / vendita', attivo: true },
+  { id: 'sig-cl', sigla: 'CL', descrizione: 'DdR C.L.A.M. Soc. Coop. - Chioggia (invio a CSM)', attivo: true },
+  { id: 'sig-ve', sigla: 'VE', descrizione: 'Compartimento Venezia / Chioggia', attivo: true },
+  { id: 'sig-ro', sigla: 'RO', descrizione: 'Provincia di Rovigo / Delta Po', attivo: true },
+  { id: 'sig-fe', sigla: 'FE', descrizione: 'Provincia di Ferrara / Goro', attivo: true },
+  { id: 'sig-fr', sigla: 'FR', descrizione: 'Provenienza Francia / UE', attivo: true },
+];
+
+export function formatDestinatarioDisplay(item) {
+  if (!item) return '';
+  const n = String(item.nome ?? '').trim();
+  const ind = String(item.indirizzo ?? '').trim();
+  return ind ? `${n} - ${ind}` : n;
+}
+
+export function syncCatalogsAndFlatArrays(parsed) {
+  if (!parsed.catalogs || typeof parsed.catalogs !== 'object') {
+    parsed.catalogs = {};
+  }
+
+  // Specie
+  if (!Array.isArray(parsed.catalogs.specie)) {
+    parsed.catalogs.specie = (parsed.specie || DEFAULT_SPECIE).map((nome, idx) => ({
+      id: `sp-${idx + 1}`,
+      nome: String(nome).trim(),
+      attivo: true,
+    }));
+  } else {
+    // Aggiungi eventuali specie presenti nell'array piatto ma non ancora nel catalogo
+    for (const s of parsed.specie || []) {
+      const clean = String(s).trim();
+      if (clean && !parsed.catalogs.specie.some((x) => x.nome.toLowerCase() === clean.toLowerCase())) {
+        parsed.catalogs.specie.push({ id: crypto.randomUUID(), nome: clean, attivo: true });
+      }
+    }
+  }
+  parsed.specie = parsed.catalogs.specie.filter((x) => x.attivo !== false).map((x) => x.nome);
+
+  // Destinatari (con indirizzo separato)
+  if (!Array.isArray(parsed.catalogs.destinatari)) {
+    parsed.catalogs.destinatari = (parsed.destinatari || DEFAULT_DESTINATARI).map((full, idx) => {
+      const s = String(full).trim();
+      const dashIdx = s.indexOf(' - ');
+      const nome = dashIdx !== -1 ? s.slice(0, dashIdx).trim() : s;
+      const indirizzo = dashIdx !== -1 ? s.slice(dashIdx + 3).trim() : '';
+      return { id: `dest-${idx + 1}`, nome, indirizzo, attivo: true };
+    });
+  } else {
+    for (const d of parsed.destinatari || []) {
+      const clean = String(d).trim();
+      if (
+        clean &&
+        !parsed.catalogs.destinatari.some((x) => formatDestinatarioDisplay(x).toLowerCase() === clean.toLowerCase())
+      ) {
+        const dashIdx = clean.indexOf(' - ');
+        parsed.catalogs.destinatari.push({
+          id: crypto.randomUUID(),
+          nome: dashIdx !== -1 ? clean.slice(0, dashIdx).trim() : clean,
+          indirizzo: dashIdx !== -1 ? clean.slice(dashIdx + 3).trim() : '',
+          attivo: true,
+        });
+      }
+    }
+  }
+  parsed.destinatari = parsed.catalogs.destinatari
+    .filter((x) => x.attivo !== false)
+    .map(formatDestinatarioDisplay);
+
+  // Fornitori / Zone di produzione
+  if (!Array.isArray(parsed.catalogs.fornitoriZone)) {
+    parsed.catalogs.fornitoriZone = structuredClone(DEFAULT_FORNITORI_ZONE);
+  }
+
+  // Sigle DdR
+  if (!Array.isArray(parsed.catalogs.sigleDdr)) {
+    parsed.catalogs.sigleDdr = structuredClone(DEFAULT_SIGLE_DDR);
+  }
+
+  return parsed;
+}
+
+export function formatLocalDateYmd(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatLocalTimestampCompact(date = new Date()) {
+  const ymd = formatLocalDateYmd(date);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${ymd}_${hh}${mm}${ss}`;
+}
+
+export function normalizeStoreShape(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Struttura archivio JSON non valida (atteso oggetto radice)');
+  }
+  if (!Array.isArray(parsed.cdmRows)) parsed.cdmRows = [];
+  if (!Array.isArray(parsed.csmRows)) parsed.csmRows = [];
+  if (!Array.isArray(parsed.specie)) parsed.specie = [...DEFAULT_SPECIE];
+  if (!Array.isArray(parsed.destinatari)) parsed.destinatari = [...DEFAULT_DESTINATARI];
+  if (!Array.isArray(parsed.duratePredefinite)) {
+    parsed.duratePredefinite = ['12 ore', '18 ore', '24 ore', '36 ore', '48 ore'];
+  }
+  if (!Array.isArray(parsed.operatori)) {
+    parsed.operatori = [];
+  }
+  if (!Array.isArray(parsed.profiliStampante)) {
+    parsed.profiliStampante = structuredClone(DEFAULT_PROFILI_STAMPANTE);
+  }
+  if (!Array.isArray(parsed.volumes)) {
+    parsed.volumes = [];
+  }
+  syncCatalogsAndFlatArrays(parsed);
+  const defaultSettings = createDefaultSettings();
+  parsed.settings = {
+    cdm: { ...defaultSettings.cdm, ...(parsed.settings?.cdm || {}) },
+    csm: { ...defaultSettings.csm, ...(parsed.settings?.csm || {}) },
+    general: { ...defaultSettings.general, ...(parsed.settings?.general || {}) },
+    quadratura: { ...defaultSettings.quadratura, ...(parsed.settings?.quadratura || {}) },
+  };
+  return parsed;
+}
+
+function createDefaultSettings() {
+  return {
+    cdm: {
+      layoutMode: 'modulo_a3',
+      includeCover: true,
+      daPag: '1',
+      aPag: '100',
+      startPageNumber: 1,
+      showPageNumbers: true,
+      minTablePages: 1,
+      offsetMmX: 0,
+      offsetMmY: 0,
+      scalaPercent: 100,
+      profiloStampanteId: '',
+      textColor: 'black',
+      defaultAlCsm: '',
+      defaultDdrUscitaSigla: '',
+    },
+    csm: {
+      layoutMode: 'modulo_a3',
+      includeCover: true,
+      daPag: '1',
+      aPag: '100',
+      startPageNumber: 1,
+      showPageNumbers: true,
+      minTablePages: 1,
+      offsetMmX: 0,
+      offsetMmY: 0,
+      scalaPercent: 100,
+      profiloStampanteId: '',
+      textColor: 'black',
+    },
+    general: {
+      consentiDateFuture: false,
+    },
+    quadratura: {
+      sogliaGiorniGiacenza: 5,
+    },
+  };
+}
+
+export function createInitialData() {
+  const today = formatLocalDateYmd(new Date());
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    specie: [...DEFAULT_SPECIE],
+    destinatari: [...DEFAULT_DESTINATARI],
+    duratePredefinite: ['12 ore', '18 ore', '24 ore', '36 ore', '48 ore'],
+    settings: createDefaultSettings(),
+    cdmRows: [
+      {
+        id: crypto.randomUUID(),
+        partita: '001/26',
+        data: today,
+        ddtIngresso: '412',
+        ddrIngressoSigla: 'VE',
+        ddrIngressoNum: '1084',
+        specie: 'Vongole Veraci',
+        quantitaIngresso: '1200',
+        numVasche: '1-2',
+        durataDepurazione: '18 ore',
+        caliMorie: '35',
+        quantitaUscita: '1165',
+        alCsmNum: 'IT 41',
+        alCdmNum: '',
+        ddrUscitaSigla: 'CL',
+        ddrUscitaNum: '501',
+        note: 'Laguna di Chioggia - Zona B',
+      },
+      {
+        id: crypto.randomUUID(),
+        partita: '002/26',
+        data: today,
+        ddtIngresso: '415',
+        ddrIngressoSigla: 'VE',
+        ddrIngressoNum: '1089',
+        specie: 'Cozze',
+        quantitaIngresso: '2500',
+        numVasche: '3-4-5',
+        durataDepurazione: '12 ore',
+        caliMorie: '80',
+        quantitaUscita: '2420',
+        alCsmNum: 'IT 41',
+        alCdmNum: '',
+        ddrUscitaSigla: 'CL',
+        ddrUscitaNum: '502',
+        note: 'Allevamento Adriatico',
+      },
+      {
+        id: crypto.randomUUID(),
+        partita: '003/26',
+        data: today,
+        ddtIngresso: '',
+        ddrIngressoSigla: 'VE',
+        ddrIngressoNum: '1095',
+        specie: 'Fasolari',
+        quantitaIngresso: '450,5',
+        numVasche: '6',
+        durataDepurazione: '24 ore',
+        caliMorie: '12,5',
+        quantitaUscita: '438',
+        alCsmNum: 'IT 41',
+        alCdmNum: '',
+        ddrUscitaSigla: 'CL',
+        ddrUscitaNum: '503',
+        note: 'Controllo sanitario regolare',
+      },
+    ],
+    csmRows: [
+      {
+        id: crypto.randomUUID(),
+        partita: 'S-001',
+        data: today,
+        ddtIngresso: '',
+        ddrIngressoSigla: 'CL',
+        ddrIngressoNum: '501',
+        partitaCdm: '001/26',
+        specie: 'Vongole Veraci',
+        quantitaIngresso: '1165',
+        caliMorie: '15',
+        pesoConfezionato: '1150',
+        ddtUscita: '1820',
+        destinatario: 'Mercato Ittico Chioggia - Box 32',
+        note: 'Retine da 1 Kg e 5 Kg',
+      },
+      {
+        id: crypto.randomUUID(),
+        partita: 'S-002',
+        data: today,
+        ddtIngresso: '892',
+        ddrIngressoSigla: 'FR',
+        ddrIngressoNum: '334',
+        partitaCdm: '-',
+        specie: 'Ostriche',
+        quantitaIngresso: '300',
+        caliMorie: '4',
+        pesoConfezionato: '296',
+        ddtUscita: '1821',
+        destinatario: 'Filiale di Bologna - Via P. Canali, 1',
+        note: 'Cassette legno x24',
+      },
+      {
+        id: crypto.randomUUID(),
+        partita: 'S-003',
+        data: today,
+        ddtIngresso: '904',
+        ddrIngressoSigla: 'VE',
+        ddrIngressoNum: '1102',
+        partitaCdm: '-',
+        specie: 'Cannelli',
+        quantitaIngresso: '180',
+        caliMorie: '5',
+        pesoConfezionato: '175',
+        ddtUscita: '1822',
+        destinatario: 'Filiale di Vicenza c/o Mercato Ortofrutticolo',
+        note: 'Mazzi da 0,5 Kg',
+      },
+      {
+        id: crypto.randomUUID(),
+        partita: 'S-004',
+        data: today,
+        ddtIngresso: '910',
+        ddrIngressoSigla: 'VE',
+        ddrIngressoNum: '1108',
+        partitaCdm: '-',
+        specie: 'Tartufi',
+        quantitaIngresso: '95',
+        caliMorie: '2',
+        pesoConfezionato: '93',
+        ddtUscita: '1823',
+        destinatario: 'Mercato Ittico Chioggia - Box 32',
+        note: 'Prodotto vivo selezionato',
+      },
+    ],
+  };
+}
+
+function makeTempPath(targetFile) {
+  const dir = path.dirname(targetFile);
+  const base = path.basename(targetFile);
+  return path.join(dir, `.${base}.${process.pid}.${Date.now()}.${++tmpCounter}.tmp`);
+}
+
+export function atomicWriteTextSync(targetFile, content) {
+  const dir = path.dirname(targetFile);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpFile = makeTempPath(targetFile);
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpFile, 'w');
+    const buf = Buffer.from(content, 'utf8');
+    fs.writeSync(fd, buf, 0, buf.length, 0);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpFile, targetFile);
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {}
+    throw err;
+  }
+}
+
+export async function atomicWriteText(targetFile, content) {
+  const dir = path.dirname(targetFile);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpFile = makeTempPath(targetFile);
+  let fh = null;
+  try {
+    fh = await fs.promises.open(tmpFile, 'w');
+    const buf = Buffer.from(content, 'utf8');
+    await fh.writeFile(buf);
+    await fh.sync();
+    await fh.close();
+    fh = null;
+
+    // Su Windows un antivirus può tenere aperto il file destinazione per pochi ms
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await fs.promises.rename(tmpFile, targetFile);
+        lastErr = null;
+        break;
+      } catch (renameErr) {
+        lastErr = renameErr;
+        if ((renameErr.code === 'EPERM' || renameErr.code === 'EBUSY' || renameErr.code === 'EACCES') && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+          continue;
+        }
+        throw renameErr;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    if (fh !== null) {
+      try { await fh.close(); } catch {}
+    }
+    try {
+      if (fs.existsSync(tmpFile)) await fs.promises.unlink(tmpFile);
+    } catch {}
+    throw err;
+  }
+}
+
+/**
+ * Serializza in coda FIFO tutte le operazioni di scrittura per la stessa cartella dati.
+ */
+export function withStoreLock(dataDir, taskFn) {
+  const key = path.resolve(dataDir);
+  const held = lockContext.getStore();
+  if (held && held.has(key)) {
+    return Promise.resolve().then(() => taskFn());
+  }
+  const prev = storeLocks.get(key) || Promise.resolve();
+  const next = prev.then(() => {
+    const nextHeld = new Set(held || []);
+    nextHeld.add(key);
+    return lockContext.run(nextHeld, () => taskFn());
+  });
+  // Impedisce che un errore blocchi le scritture successive della coda
+  storeLocks.set(
+    key,
+    next.catch(() => {})
+  );
+  return next;
+}
+
+async function ensureDailyRotatingBackup(dataDir, fallbackData, now = new Date(), maxBackups = MAX_DAILY_BACKUPS) {
+  const backupDir = path.join(dataDir, 'backup');
+  await fs.promises.mkdir(backupDir, { recursive: true });
+
+  const ymd = formatLocalDateYmd(now);
+  const dailyFile = path.join(backupDir, `archivio_clam_${ymd}.json`);
+
+  if (!fs.existsSync(dailyFile)) {
+    const dbFile = path.join(dataDir, 'archivio_clam.json');
+    let snapshotContent = null;
+    if (fs.existsSync(dbFile)) {
+      try {
+        const raw = await fs.promises.readFile(dbFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          snapshotContent = raw.endsWith('\n') ? raw : `${raw}\n`;
+        }
+      } catch {
+        snapshotContent = null;
+      }
+    }
+    if (!snapshotContent) {
+      snapshotContent = JSON.stringify(fallbackData, null, 2) + '\n';
+    }
+    await atomicWriteText(dailyFile, snapshotContent);
+  }
+
+  // Rotazione: conserva gli ultimi maxBackups backup giornalieri automatici
+  const entries = await fs.promises.readdir(backupDir);
+  const dailyBackups = entries
+    .filter((f) => /^archivio_clam_\d{4}-\d{2}-\d{2}\.json$/.test(f))
+    .sort(); // Ordine cronologico YYYY-MM-DD
+
+  if (dailyBackups.length > maxBackups) {
+    const toRemove = dailyBackups.slice(0, dailyBackups.length - maxBackups);
+    for (const oldName of toRemove) {
+      try {
+        await fs.promises.unlink(path.join(backupDir, oldName));
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Crea un backup esplicito e verificato prima di eseguire una migrazione dello schema dati.
+ */
+export async function createPreMigrationBackup(dataDir = DEFAULT_DATA_DIR, label = 'migrazione', now = new Date()) {
+  const dbFile = path.join(dataDir, 'archivio_clam.json');
+  if (!fs.existsSync(dbFile)) return null;
+  const raw = await fs.promises.readFile(dbFile, 'utf8');
+  JSON.parse(raw); // Verifica integrità prima di salvare il backup pre-migrazione
+  const backupDir = path.join(dataDir, 'backup');
+  await fs.promises.mkdir(backupDir, { recursive: true });
+  const safeLabel = String(label).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const ts = formatLocalTimestampCompact(now);
+  let target = path.join(backupDir, `pre_${safeLabel}_${ts}.json`);
+  let suffix = 1;
+  while (fs.existsSync(target)) {
+    target = path.join(backupDir, `pre_${safeLabel}_${ts}_${suffix++}.json`);
+  }
+  await atomicWriteText(target, raw.endsWith('\n') ? raw : `${raw}\n`);
+  return target;
+}
+
+function findLatestValidBackupSync(dataDir) {
+  const backupDir = path.join(dataDir, 'backup');
+  if (!fs.existsSync(backupDir)) return null;
+  const files = fs
+    .readdirSync(backupDir)
+    .filter((f) => f.toLowerCase().endsWith('.json'))
+    .map((name) => {
+      const fullPath = path.join(backupDir, name);
+      const stat = fs.statSync(fullPath);
+      return { name, fullPath, mtimeMs: stat.mtimeMs };
+    })
+    // Ordina dal più recente al più vecchio (a parità di mtime, ordine alfabetico decrescente)
+    .sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : b.name.localeCompare(a.name)));
+
+  for (const candidate of files) {
+    try {
+      const raw = fs.readFileSync(candidate.fullPath, 'utf8');
+      const parsed = normalizeStoreShape(JSON.parse(raw));
+      return { ...candidate, raw, parsed };
+    } catch {
+      // Ignora eventuali backup non validi e prova il precedente
+    }
+  }
+  return null;
+}
+
+/**
+ * Carica l'archivio restituendo stato e metadati di eventuale ripristino d'emergenza.
+ */
+export function loadStoreWithMeta(dataDir = DEFAULT_DATA_DIR) {
+  const dbFile = path.join(dataDir, 'archivio_clam.json');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+
+  if (!fs.existsSync(dbFile)) {
+    const initial = createInitialData();
+    atomicWriteTextSync(dbFile, JSON.stringify(initial, null, 2) + '\n');
+    return { state: initial, systemAlert: null, readOnlyCorrupt: false };
+  }
+
+  try {
+    const raw = fs.readFileSync(dbFile, 'utf8');
+    const parsed = normalizeStoreShape(JSON.parse(raw));
+    return { state: parsed, systemAlert: null, readOnlyCorrupt: false };
+  } catch (err) {
+    const ts = formatLocalTimestampCompact(new Date());
+    const validBackup = findLatestValidBackupSync(dataDir);
+
+    if (validBackup) {
+      // Non sovrascrive i dati corrotti: conserva il file danneggiato con suffisso .corrotto_<ts>.json
+      let corruptCopyName = `archivio_clam.corrotto_${ts}.json`;
+      let corruptCopyPath = path.join(dataDir, corruptCopyName);
+      let k = 1;
+      while (fs.existsSync(corruptCopyPath)) {
+        corruptCopyName = `archivio_clam.corrotto_${ts}_${k++}.json`;
+        corruptCopyPath = path.join(dataDir, corruptCopyName);
+      }
+      fs.renameSync(dbFile, corruptCopyPath);
+      atomicWriteTextSync(dbFile, JSON.stringify(validBackup.parsed, null, 2) + '\n');
+
+      const alertMsg =
+        `Attenzione: all'avvio il file archivio_clam.json risultava danneggiato ` +
+        `(conservato intatto in "${corruptCopyName}"). ` +
+        `È stato ripristinato automaticamente l'ultimo backup valido ("${validBackup.name}"). ` +
+        `Controlla le ultime registrazioni inserite.`;
+      console.warn(`[RIPRISTINO ARCHIVIO] ${alertMsg}`);
+
+      return {
+        state: validBackup.parsed,
+        readOnlyCorrupt: false,
+        systemAlert: {
+          level: 'warning',
+          code: 'CORRUPT_RESTORED',
+          message: alertMsg,
+          restoredFrom: validBackup.name,
+          corruptedSavedAs: corruptCopyName,
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    // Nessun backup valido disponibile: NON sovrascrive archivio_clam.json e blocca scritture automatiche
+    const alertMsg =
+      `ERRORE CRITICO: il file archivio_clam.json è danneggiato (${err.message}) e non è presente ` +
+      `alcun backup valido in data/backup/. Il file danneggiato NON è stato sovrascritto: ` +
+      `ripristina un backup .json dalla scheda "Anagrafiche & Opzioni PDF" prima di modificare i dati.`;
+    console.error(`[ARCHIVIO CORROTTO] ${alertMsg}`);
+
+    const emptySafe = createInitialData();
+    emptySafe.cdmRows = [];
+    emptySafe.csmRows = [];
+    return {
+      state: emptySafe,
+      readOnlyCorrupt: true,
+      systemAlert: {
+        level: 'error',
+        code: 'CORRUPT_NO_BACKUP',
+        message: alertMsg,
+        timestamp: new Date().toISOString(),
+      },
+    };
+  }
+}
+
+export function loadStore(dataDir = DEFAULT_DATA_DIR) {
+  return loadStoreWithMeta(dataDir).state;
+}
+
+export function saveStore(data, dataDir = DEFAULT_DATA_DIR, options = {}) {
+  const { now = new Date(), maxBackups = MAX_DAILY_BACKUPS } = options;
+  return withStoreLock(dataDir, async () => {
+    const dbFile = path.join(dataDir, 'archivio_clam.json');
+    await fs.promises.mkdir(dataDir, { recursive: true });
+    await ensureDailyRotatingBackup(dataDir, data, now, maxBackups);
+    data.updatedAt = now.toISOString();
+    const serialized = JSON.stringify(data, null, 2) + '\n';
+    await atomicWriteText(dbFile, serialized);
+    return data;
+  });
+}

@@ -1,0 +1,24 @@
+# Dipendenze Node (progetto zero-dependencies, precauzionale)
+node_modules/
+npm-debug.log*
+
+# Archivio dati operativo locale, utenti, audit log e backup aziendali
+# (generati automaticamente in locale al primo avvio; non pubblicare su GitHub)
+data/*
+!data/.gitkeep
+!data/config.example.json
+
+# File temporanei, di stato runtime e dump di analisi
+*.tmp
+*.tmp.*
+*.corrotto*
+.port
+.port.err
+repomix-output.*
+
+# File di sistema operativo ed editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
