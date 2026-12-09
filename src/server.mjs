@@ -105,6 +105,37 @@ const MIME_TYPES = {
   '.pdf': 'application/pdf',
 };
 
+// Header di sicurezza applicati a ogni risposta (S1): nessun cambiamento funzionale per l'interfaccia locale.
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+};
+
+// CSP della pagina principale: solo script/moduli locali, stili inline consentiti (attributi style dell'interfaccia),
+// anteprime PDF in iframe dalla stessa origine, nessun plugin e nessun inquadramento da siti esterni.
+const PAGE_CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'self'",
+].join('; ');
+
+function applySecurityHeaders(res) {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -641,6 +672,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
   };
 
   const requestHandler = async (req, res) => {
+    applySecurityHeaders(res);
     try {
       const urlObj = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = urlObj.pathname;
@@ -2987,6 +3019,10 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       if (filePath.startsWith(PUBLIC_DIR) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
         const ext = path.extname(filePath).toLowerCase();
         const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        if (ext === '.html') {
+          res.setHeader('Content-Security-Policy', PAGE_CONTENT_SECURITY_POLICY);
+          res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+        }
         res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
         return fs.createReadStream(filePath).pipe(res);
       }
