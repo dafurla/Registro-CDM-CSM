@@ -1,5 +1,6 @@
 import http from 'http';
 import https from 'https';
+import net from 'net';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -134,6 +135,29 @@ function applySecurityHeaders(res) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     res.setHeader(name, value);
   }
+}
+
+/**
+ * Estrae il nome host (minuscolo, senza porta e senza parentesi IPv6) dall'header Host.
+ * Restituisce null se l'header è sintatticamente non valido, '' se assente.
+ */
+function parseHostHeaderName(hostHeader) {
+  if (hostHeader === undefined || hostHeader === null || hostHeader === '') return '';
+  const m = /^(?:\[([0-9a-fA-F:.]+)\]|([A-Za-z0-9._-]+))(?::(\d{1,5}))?$/.exec(String(hostHeader).trim());
+  if (!m) return null;
+  return (m[1] || m[2]).toLowerCase();
+}
+
+/**
+ * Protezione DNS rebinding (S2): senza autenticazione il server accetta solo richieste indirizzate
+ * a un indirizzo IP letterale o a "localhost". Un sito esterno che ri-punta il proprio dominio su
+ * 127.0.0.1 invia il proprio nome host nell'header Host e viene quindi rifiutato.
+ */
+function isHostAllowedWithoutAuth(hostName) {
+  if (hostName === '') return true; // HTTP/1.0 senza Host: nessun nome di dominio da cui provenire
+  if (!hostName) return false;
+  if (hostName === 'localhost') return true;
+  return net.isIP(hostName) !== 0;
 }
 
 function readBody(req) {
@@ -674,7 +698,18 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
   const requestHandler = async (req, res) => {
     applySecurityHeaders(res);
     try {
-      const urlObj = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+      const hostName = parseHostHeaderName(req.headers.host);
+      if (hostName === null) {
+        return sendJson(res, 400, { error: 'Richiesta non valida: intestazione Host non valida.' });
+      }
+      if (!isAuthEnabled() && !isHostAllowedWithoutAuth(hostName)) {
+        return sendJson(res, 421, {
+          error:
+            'Richiesta rifiutata: nome host non ammesso. In modalità locale apri il programma da http://127.0.0.1 o http://localhost.',
+        });
+      }
+
+      const urlObj = new URL(req.url, 'http://127.0.0.1');
       const pathname = urlObj.pathname;
 
       // Healthcheck per avvio .bat e monitoraggio locale
