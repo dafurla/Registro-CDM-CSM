@@ -222,6 +222,47 @@ function checkSameOriginError(req, pathname, isHttps = false) {
   return null;
 }
 
+class HttpRequestError extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.name = 'HttpRequestError';
+    this.statusCode = statusCode;
+  }
+}
+
+function isJsonContentType(req) {
+  const raw = req.headers['content-type'];
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  const mediaType = raw.split(';')[0].trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+/**
+ * Protezione Content-Type (S4): le richieste mutanti verso /api/* devono usare Content-Type application/json
+ * quando specificano un Content-Type o trasportano un corpo, bloccando invii da <form> HTML o text/plain (415).
+ */
+function checkApiContentTypeError(req, pathname) {
+  if (!pathname.startsWith('/api/')) return null;
+  if (pathname === '/api/audit' || pathname.startsWith('/api/audit/')) return null;
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return null;
+
+  const ct = req.headers['content-type'];
+  if (ct !== undefined && !isJsonContentType(req)) {
+    return 'Tipo di contenuto non supportato: è richiesto Content-Type application/json.';
+  }
+
+  const cl = req.headers['content-length'];
+  const hasDeclaredBody =
+    (typeof cl === 'string' && cl.trim() !== '' && Number(cl) > 0) ||
+    req.headers['transfer-encoding'] !== undefined;
+  if (hasDeclaredBody && !isJsonContentType(req)) {
+    return 'Tipo di contenuto non supportato: per inviare un payload è richiesto Content-Type application/json.';
+  }
+
+  return null;
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -235,7 +276,18 @@ function readBody(req) {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => {
+      if (total > 0 && !isJsonContentType(req)) {
+        reject(
+          new HttpRequestError(
+            415,
+            'Tipo di contenuto non supportato: per inviare un payload è richiesto Content-Type application/json.'
+          )
+        );
+        return;
+      }
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
     req.on('error', reject);
   });
 }
@@ -777,6 +829,11 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       const csrfErr = checkSameOriginError(req, pathname, isHttps);
       if (csrfErr) {
         return sendJson(res, 403, { ok: false, error: csrfErr });
+      }
+
+      const contentTypeErr = checkApiContentTypeError(req, pathname);
+      if (contentTypeErr) {
+        return sendJson(res, 415, { ok: false, error: contentTypeErr });
       }
 
       // Healthcheck per avvio .bat e monitoraggio locale
@@ -3131,8 +3188,16 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
       sendJson(res, 404, { error: 'Risorsa non trovata' });
     } catch (err) {
+      if (err instanceof HttpRequestError) {
+        if (!res.headersSent) {
+          sendJson(res, err.statusCode, { ok: false, error: err.message });
+        }
+        return;
+      }
       console.error('Errore server:', err);
-      sendJson(res, 500, { error: err.message || 'Errore interno del server' });
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: err.message || 'Errore interno del server' });
+      }
     }
   };
 
