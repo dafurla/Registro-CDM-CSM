@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { DEFAULT_DATA_DIR, atomicWriteText } from './store.mjs';
 
 export const VALID_ROLES = ['admin', 'operatore_cdm', 'operatore_csm', 'sola_lettura'];
+export const MAX_PASSWORD_LENGTH = 256;
 
 export const ROLE_LABELS_IT = {
   admin: 'Amministratore',
@@ -20,16 +21,37 @@ export function hashPassword(password, saltHex = crypto.randomBytes(16).toString
   };
 }
 
+const DUMMY_CREDS = hashPassword(crypto.randomBytes(16).toString('hex'));
+
 export function verifyPassword(password, saltHex, expectedHashHex) {
-  if (!password || !saltHex || !expectedHashHex) return false;
+  if (typeof password !== 'string' || !password || !saltHex || !expectedHashHex) return false;
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    // Esegue comunque una derivazione fittizia su input corto per mantenere tempo costante senza DoS CPU
+    crypto.scryptSync('pwd-troppo-lunga', Buffer.from(DUMMY_CREDS.salt, 'hex'), 64);
+    return false;
+  }
   try {
-    const derived = crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), 64);
+    const derived = crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), 64);
     const expected = Buffer.from(expectedHashHex, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
   } catch {
     return false;
   }
+}
+
+/**
+ * Verifica la password di un utente mantenendo costante il costo computazionale scrypt
+ * anche quando lo username non esiste o è disattivato (anti-enumerazione utenti via timing, S7).
+ */
+export function verifyUserPasswordConstantTime(password, user) {
+  const pwdStr = typeof password === 'string' ? password : '';
+  if (!user || !user.passwordSalt || !user.passwordHash) {
+    const bounded = pwdStr && pwdStr.length <= MAX_PASSWORD_LENGTH ? pwdStr : 'utente-inesistente';
+    verifyPassword(bounded, DUMMY_CREDS.salt, DUMMY_CREDS.hash);
+    return false;
+  }
+  return verifyPassword(pwdStr, user.passwordSalt, user.passwordHash);
 }
 
 export function sanitizeUser(user) {
@@ -70,7 +92,10 @@ export function validateNewUserPayload({ username, nomeCompleto, password, ruolo
   const cleanUser = String(username ?? '')
     .trim()
     .toLowerCase();
-  const cleanName = String(nomeCompleto ?? '').trim() || cleanUser;
+  const cleanName =
+    String(nomeCompleto ?? '')
+      .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+      .trim() || cleanUser;
   const cleanRole = VALID_ROLES.includes(ruolo) ? ruolo : '';
 
   if (!/^[a-z0-9._-]{3,40}$/.test(cleanUser)) {
@@ -78,6 +103,9 @@ export function validateNewUserPayload({ username, nomeCompleto, password, ruolo
       ok: false,
       error: 'Lo username deve avere 3–40 caratteri (lettere minuscole, numeri, punto, trattino).',
     };
+  }
+  if (cleanName.length > 120) {
+    return { ok: false, error: 'Il nome completo non può superare 120 caratteri.' };
   }
   if (existingUsers.some((u) => String(u.username || '').toLowerCase() === cleanUser)) {
     return { ok: false, error: `Esiste già un utente con username "${cleanUser}".` };
@@ -87,6 +115,9 @@ export function validateNewUserPayload({ username, nomeCompleto, password, ruolo
   }
   if (typeof password !== 'string' || password.length < 8) {
     return { ok: false, error: 'La password deve contenere almeno 8 caratteri.' };
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    return { ok: false, error: `La password non può superare ${MAX_PASSWORD_LENGTH} caratteri.` };
   }
 
   const { salt, hash } = hashPassword(password);
@@ -114,6 +145,7 @@ export function canRolePerform(ruolo, action) {
   if (action === 'read') return true;
   if (ruolo === 'admin') return true;
   if (ruolo === 'sola_lettura') return false;
+  if (action === 'write_any') return ruolo === 'operatore_cdm' || ruolo === 'operatore_csm';
   if (action === 'write_cdm') return ruolo === 'operatore_cdm';
   if (action === 'write_csm') return ruolo === 'operatore_csm';
   return false;
@@ -139,9 +171,36 @@ export function createAuthSessionManager({
   maxFailedAttempts = 5,
   windowMs = 5 * 60 * 1000,
   lockoutMs = 60 * 1000,
+  maxSessions = 1000,
+  maxTrackedIps = 5000,
 } = {}) {
   const sessions = new Map(); // token -> { userId, createdAtMs, expiresAtMs }
   const failedByIp = new Map(); // ip -> { count, firstFailMs, lockedUntilMs }
+
+  function pruneSessions(now = Date.now()) {
+    for (const [tok, sess] of sessions.entries()) {
+      if (now > sess.expiresAtMs) sessions.delete(tok);
+    }
+    while (sessions.size >= maxSessions) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      sessions.delete(oldestKey);
+    }
+  }
+
+  function pruneFailedIps(now = Date.now()) {
+    for (const [k, rec] of failedByIp.entries()) {
+      const lockExpired = !rec.lockedUntilMs || now >= rec.lockedUntilMs;
+      if (lockExpired && now - rec.firstFailMs > windowMs) {
+        failedByIp.delete(k);
+      }
+    }
+    while (failedByIp.size >= maxTrackedIps) {
+      const oldestKey = failedByIp.keys().next().value;
+      if (oldestKey === undefined) break;
+      failedByIp.delete(oldestKey);
+    }
+  }
 
   function extractTokenFromReq(req) {
     const authHdr = req.headers['authorization'];
@@ -153,8 +212,9 @@ export function createAuthSessionManager({
   }
 
   function createSession(userId, durationHours = 12) {
-    const token = crypto.randomBytes(32).toString('hex');
     const now = Date.now();
+    pruneSessions(now);
+    const token = crypto.randomBytes(32).toString('hex');
     const ttlMs = Math.max(1, Number(durationHours) || 12) * 3600 * 1000;
     sessions.set(token, {
       userId,
@@ -210,6 +270,7 @@ export function createAuthSessionManager({
 
   function recordFailedLogin(ip) {
     const now = Date.now();
+    if (failedByIp.size >= maxTrackedIps) pruneFailedIps(now);
     let rec = failedByIp.get(ip);
     if (!rec || now - rec.firstFailMs > windowMs) {
       rec = { count: 0, firstFailMs: now, lockedUntilMs: 0 };

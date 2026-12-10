@@ -64,10 +64,11 @@ import {
 } from './volumes.mjs';
 import {
   ROLE_LABELS_IT,
+  MAX_PASSWORD_LENGTH,
   loadUsersSync,
   saveUsers,
   sanitizeUser,
-  verifyPassword,
+  verifyUserPasswordConstantTime,
   hashPassword,
   validateNewUserPayload,
   canRolePerform,
@@ -946,10 +947,31 @@ function registerOperatoreInList(state, operatore) {
   }
 }
 
+function isLoopbackAddress(addr) {
+  if (typeof addr !== 'string') return false;
+  const clean = addr.trim().toLowerCase();
+  if (clean === '::1') return true;
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) return true;
+  if (/^::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) return true;
+  return false;
+}
+
+const FORZATURA_PASSWORD = 'CLAM';
+const FORZATURA_EXPECTED_DIGEST = crypto.createHash('sha256').update(FORZATURA_PASSWORD, 'utf8').digest();
+
+function verifyForzaturaPassword(candidate) {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  const candDigest = crypto.createHash('sha256').update(trimmed, 'utf8').digest();
+  return crypto.timingSafeEqual(candDigest, FORZATURA_EXPECTED_DIGEST);
+}
+
 export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } = {}) {
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
   const authSessions = createAuthSessionManager();
+  const forzaturaLimiter = createAuthSessionManager();
 
   const initialLoad = loadStoreWithMeta(dataDir);
   let state = initialLoad.readOnlyCorrupt
@@ -1036,6 +1058,30 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
     return true;
   };
 
+  const evaluateInlineForzatura = (req, res, payload) => {
+    const rawCandidate = payload?._passwordForzatura;
+    const candidate = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
+    if (!candidate) {
+      return { allowed: false, responded: false };
+    }
+    const clientIp = req.socket?.remoteAddress || 'unknown';
+    const rl = forzaturaLimiter.checkRateLimit(clientIp);
+    if (rl.blocked) {
+      res.setHeader('Retry-After', String(rl.retryAfterSec));
+      sendJson(res, 429, {
+        ok: false,
+        error: `Troppi tentativi di forzatura errati. Riprova tra ${rl.retryAfterSec} secondi.`,
+      });
+      return { allowed: false, responded: true };
+    }
+    if (!verifyForzaturaPassword(candidate)) {
+      forzaturaLimiter.recordFailedLogin(clientIp);
+      return { allowed: false, responded: false };
+    }
+    forzaturaLimiter.clearFailedLogins(clientIp);
+    return { allowed: true, responded: false };
+  };
+
   const requestHandler = async (req, res) => {
     applySecurityHeaders(res);
     try {
@@ -1082,14 +1128,26 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       }
 
       if (pathname === '/api/auth/bootstrap' && req.method === 'POST') {
+        const clientIp = req.socket?.remoteAddress || '';
+        if (!isLoopbackAddress(clientIp)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error:
+              'La creazione del primo amministratore è consentita esclusivamente dalla postazione server locale (127.0.0.1).',
+          });
+        }
         if (users.length > 0) {
           return sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' });
         }
         const payload = await readJsonObject(req);
-        const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, users);
-        if (!val.ok) return sendJson(res, 422, { error: val.error });
 
         return await withStoreLock(dataDir, async () => {
+          if (users.length > 0) {
+            return sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' });
+          }
+          const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, users);
+          if (!val.ok) return sendJson(res, 422, { error: val.error });
+
           users.push(val.user);
           await saveUsers(users, dataDir);
           const sess = authSessions.createSession(val.user.id, appConfig.rete?.sessioneDurataOre || 12);
@@ -1113,19 +1171,20 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const clientIp = req.socket?.remoteAddress || 'unknown';
         const rl = authSessions.checkRateLimit(clientIp);
         if (rl.blocked) {
+          res.setHeader('Retry-After', String(rl.retryAfterSec));
           return sendJson(res, 429, {
             error: `Troppi tentativi di accesso errati. Riprova tra ${rl.retryAfterSec} secondi.`,
           });
         }
         const payload = await readJsonObject(req);
         const uname = String(payload.username ?? '').trim().toLowerCase();
-        const pwd = String(payload.password ?? '');
+        const pwd = typeof payload.password === 'string' ? payload.password : '';
         const found = users.find((u) => u.username === uname && u.attivo !== false);
 
-        if (!found || !verifyPassword(pwd, found.passwordSalt, found.passwordHash)) {
+        if (!verifyUserPasswordConstantTime(pwd, found)) {
           authSessions.recordFailedLogin(clientIp);
           await appendAuditEvent(dataDir, {
-            utente: uname || 'sconosciuto',
+            utente: uname.slice(0, 60) || 'sconosciuto',
             azione: 'LOGIN_FALLITO',
             dettagli: { ip: clientIp },
           });
@@ -1187,7 +1246,6 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       }
 
       // --- API VERIFICA PASSWORD DI FORZATURA REGISTRO UFFICIALE ("CLAM") ---
-      const FORZATURA_PASSWORD = 'CLAM';
       if (pathname === '/api/forzatura/verify' && req.method === 'POST') {
         const payload = await readJsonObject(req, { optional: true });
         const neededPerm =
@@ -1195,11 +1253,21 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             ? 'write_csm'
             : payload.registro === 'cdm'
               ? 'write_cdm'
-              : 'read';
+              : 'write_any';
         if (!requireAccess(req, res, neededPerm).ok) return;
+        const clientIp = req.socket?.remoteAddress || 'unknown';
+        const rl = forzaturaLimiter.checkRateLimit(clientIp);
+        if (rl.blocked) {
+          res.setHeader('Retry-After', String(rl.retryAfterSec));
+          return sendJson(res, 429, {
+            ok: false,
+            error: `Troppi tentativi di forzatura errati. Riprova tra ${rl.retryAfterSec} secondi.`,
+          });
+        }
         const operatore = resolveOperatore(req, payload) || 'Operatore';
-        const pwd = String(payload.password ?? '').trim();
-        if (pwd !== FORZATURA_PASSWORD) {
+        const pwd = typeof payload.password === 'string' ? payload.password : '';
+        if (!verifyForzaturaPassword(pwd)) {
+          forzaturaLimiter.recordFailedLogin(clientIp);
           await appendAuditEvent(dataDir, {
             utente: operatore,
             azione: 'FORZATURA_PASSWORD_ERRATA',
@@ -1213,6 +1281,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             error: 'Password di forzatura non corretta.',
           });
         }
+        forzaturaLimiter.clearFailedLogins(clientIp);
         return sendJson(res, 200, { ok: true });
       }
 
@@ -1347,7 +1416,8 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           }
 
           if (patch.nomeCompleto !== undefined) {
-            u.nomeCompleto = String(patch.nomeCompleto).trim() || u.username;
+            const cleanFullName = sanitizeOperatoreName(patch.nomeCompleto);
+            u.nomeCompleto = cleanFullName || u.username;
           }
           if (patch.ruolo !== undefined && ROLE_LABELS_IT[patch.ruolo]) {
             u.ruolo = patch.ruolo;
@@ -1357,8 +1427,13 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             if (!u.attivo) authSessions.revokeUserSessions(u.id);
           }
           if (patch.newPassword !== undefined && String(patch.newPassword).length > 0) {
-            if (String(patch.newPassword).length < 8) {
+            if (typeof patch.newPassword !== 'string' || patch.newPassword.length < 8) {
               return sendJson(res, 422, { error: 'La nuova password deve avere almeno 8 caratteri.' });
+            }
+            if (patch.newPassword.length > MAX_PASSWORD_LENGTH) {
+              return sendJson(res, 422, {
+                error: `La nuova password non può superare ${MAX_PASSWORD_LENGTH} caratteri.`,
+              });
             }
             const { salt, hash } = hashPassword(patch.newPassword);
             u.passwordSalt = salt;
@@ -1594,6 +1669,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       }
 
       if (req.method === 'POST' && pathname === '/api/backups/preview') {
+        if (!requireAccess(req, res, 'admin').ok) return;
         const payload = await readJsonObject(req, { maxBytes: MAX_ARCHIVE_BODY_BYTES });
         let parsedArchive = null;
         let sourceName = 'File selezionato';
@@ -1629,6 +1705,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
       // API: Conferma presa visione avviso di sistema
       if (req.method === 'POST' && pathname === '/api/ack-alert') {
+        if (!requireAccess(req, res, 'write_any').ok) return;
         if (!readOnlyCorrupt) {
           systemAlert = null;
         }
@@ -2404,15 +2481,17 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               });
             }
 
-            const isForzaturaValid =
-              String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
-            if (existing.stampata === true && !isForzaturaValid) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'RIGA_STAMPATA_UFFICIALE',
-                error:
-                  'Riga già stampata su registro ufficiale: non può essere eliminata o sostituita senza opzione "Forzatura".',
-              });
+            if (existing.stampata === true) {
+              const forz = evaluateInlineForzatura(req, res, payload);
+              if (forz.responded) return;
+              if (!forz.allowed) {
+                return sendJson(res, 409, {
+                  ok: false,
+                  code: 'RIGA_STAMPATA_UFFICIALE',
+                  error:
+                    'Riga già stampata su registro ufficiale: non può essere eliminata o sostituita senza opzione "Forzatura".',
+                });
+              }
             }
 
             const prima = structuredClone(existing);
@@ -2483,15 +2562,17 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
                 error: 'La riga è annullata e non può più essere modificata.',
               });
             }
-            const isForzaturaValid =
-              String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
-            if (existing.stampata === true && !isForzaturaValid) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'RIGA_STAMPATA_UFFICIALE',
-                error:
-                  'La riga è già stata stampata su registro ufficiale e non può più essere modificata. Usa l’opzione "Forzatura" per sbloccarla.',
-              });
+            if (existing.stampata === true) {
+              const forz = evaluateInlineForzatura(req, res, payload);
+              if (forz.responded) return;
+              if (!forz.allowed) {
+                return sendJson(res, 409, {
+                  ok: false,
+                  code: 'RIGA_STAMPATA_UFFICIALE',
+                  error:
+                    'La riga è già stata stampata su registro ufficiale e non può più essere modificata. Usa l’opzione "Forzatura" per sbloccarla.',
+                });
+              }
             }
 
             const mergedInput = { ...existing, ...payload };
@@ -2650,15 +2731,17 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             return sendJson(res, 409, { error: 'Impossibile registrare vendite su una riga CDM annullata.' });
           }
 
-          const isForzaturaValid =
-            String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
-          if (cdmRow.stampata === true && !isForzaturaValid) {
-            return sendJson(res, 409, {
-              ok: false,
-              code: 'RIGA_STAMPATA_UFFICIALE',
-              error:
-                'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per aggiornare gli scarichi di vendita diretta.',
-            });
+          if (cdmRow.stampata === true) {
+            const forz = evaluateInlineForzatura(req, res, payload);
+            if (forz.responded) return;
+            if (!forz.allowed) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'RIGA_STAMPATA_UFFICIALE',
+                error:
+                  'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per aggiornare gli scarichi di vendita diretta.',
+              });
+            }
           }
 
           const saleVal = validateVenditaDirettaPayload(payload, {
@@ -2777,15 +2860,17 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             });
           }
 
-          const isForzaturaValid =
-            String(payload._passwordForzatura ?? '').trim() === FORZATURA_PASSWORD;
-          if (cdmRow.stampata === true && !isForzaturaValid) {
-            return sendJson(res, 409, {
-              ok: false,
-              code: 'RIGA_STAMPATA_UFFICIALE',
-              error:
-                'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per rimuovere uno scarico.',
-            });
+          if (cdmRow.stampata === true) {
+            const forz = evaluateInlineForzatura(req, res, payload);
+            if (forz.responded) return;
+            if (!forz.allowed) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'RIGA_STAMPATA_UFFICIALE',
+                error:
+                  'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per rimuovere uno scarico.',
+              });
+            }
           }
 
           if (!Array.isArray(cdmRow.venditeDirette)) cdmRow.venditeDirette = [];
@@ -3255,6 +3340,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         }
 
         if (req.method === 'POST') {
+          if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
           const body = await readJsonObject(req, { maxBytes: MAX_ARCHIVE_BODY_BYTES });
           if (Array.isArray(body.rows)) rowsToRender = body.rows;
           if (body.options && typeof body.options === 'object' && !Array.isArray(body.options)) {
