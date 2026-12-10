@@ -226,6 +226,7 @@ function checkSameOriginError(req, pathname, isHttps = false) {
 const MAX_JSON_BODY_BYTES = 512 * 1024; // 512 KB per API ordinarie
 const MAX_ARCHIVE_BODY_BYTES = 25 * 1024 * 1024; // 25 MB per backup/ripristino e PDF custom
 const HARD_DRAIN_LIMIT_BYTES = MAX_ARCHIVE_BODY_BYTES + 1024 * 1024;
+const MAX_URL_LENGTH = 8192;
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 class HttpRequestError extends Error {
@@ -835,6 +836,117 @@ function normalizeFormatoCarta(rawVal, fallback = 'a3') {
   return clean;
 }
 
+function parseBoundedNumber(rawVal, label, { min, max, integer = false }) {
+  if (rawVal === null || rawVal === undefined || String(rawVal).trim() === '') {
+    throw new HttpRequestError(400, `Parametro "${label}" mancante o vuoto.`);
+  }
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || (integer && !Number.isInteger(num)) || num < min || num > max) {
+    throw new HttpRequestError(
+      400,
+      `Parametro "${label}" non valido (atteso ${integer ? 'intero' : 'numero'} tra ${min} e ${max}).`
+    );
+  }
+  return num;
+}
+
+function parseOptionalSogliaGiorni(searchParams) {
+  if (!searchParams.has('sogliaGiorni')) return undefined;
+  const raw = searchParams.get('sogliaGiorni');
+  if (raw === null || raw.trim() === '') return undefined;
+  return parseBoundedNumber(raw, 'sogliaGiorni', { min: 1, max: 3650, integer: true });
+}
+
+function validateStatePatch(patch) {
+  if (patch.cdmRows !== undefined || patch.csmRows !== undefined) {
+    return 'La sovrascrittura massiva delle righe non è consentita per tutela del registro. Usa le API dedicate alle singole registrazioni.';
+  }
+  if (patch.volumes !== undefined) {
+    return "La modifica diretta dell'elenco volumi non è consentita: usa le API dedicate ai volumi.";
+  }
+  for (const strListKey of ['specie', 'destinatari', 'duratePredefinite', 'operatori']) {
+    if (patch[strListKey] !== undefined) {
+      if (
+        !Array.isArray(patch[strListKey]) ||
+        patch[strListKey].length > 2000 ||
+        patch[strListKey].some((x) => typeof x !== 'string' || x.length > 250)
+      ) {
+        return `Formato non valido per l'elenco "${strListKey}".`;
+      }
+    }
+  }
+  if (patch.profiliStampante !== undefined) {
+    if (!Array.isArray(patch.profiliStampante) || patch.profiliStampante.length > 100) {
+      return 'Elenco profili stampante non valido.';
+    }
+    for (const p of patch.profiliStampante) {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) {
+        return 'Profilo stampante non valido.';
+      }
+      if (typeof p.id !== 'string' || !p.id.trim() || p.id.length > 80) {
+        return 'ID profilo stampante non valido.';
+      }
+      if (typeof p.nome !== 'string' || !p.nome.trim() || p.nome.length > 120) {
+        return 'Nome profilo stampante non valido.';
+      }
+      const fc = String(p.formatoCarta ?? 'a3').trim().toLowerCase();
+      if (fc !== 'a3' && fc !== 'a4') {
+        return "Formato carta nel profilo stampante non valido (ammessi 'a3' o 'a4').";
+      }
+      if (p.offsetMmX !== undefined && (!Number.isFinite(Number(p.offsetMmX)) || Math.abs(Number(p.offsetMmX)) > 100)) {
+        return 'Offset X del profilo stampante fuori intervallo (-100..100 mm).';
+      }
+      if (p.offsetMmY !== undefined && (!Number.isFinite(Number(p.offsetMmY)) || Math.abs(Number(p.offsetMmY)) > 100)) {
+        return 'Offset Y del profilo stampante fuori intervallo (-100..100 mm).';
+      }
+      if (
+        p.scalaPercent !== undefined &&
+        (!Number.isFinite(Number(p.scalaPercent)) || Number(p.scalaPercent) < 25 || Number(p.scalaPercent) > 250)
+      ) {
+        return 'Scala % del profilo stampante fuori intervallo (25..250%).';
+      }
+    }
+  }
+  if (patch.settings !== undefined) {
+    if (!patch.settings || typeof patch.settings !== 'object' || Array.isArray(patch.settings)) {
+      return 'Oggetto impostazioni (settings) non valido.';
+    }
+    for (const sub of ['cdm', 'csm', 'general', 'quadratura']) {
+      if (
+        patch.settings[sub] !== undefined &&
+        (!patch.settings[sub] || typeof patch.settings[sub] !== 'object' || Array.isArray(patch.settings[sub]))
+      ) {
+        return `Sezione settings.${sub} non valida.`;
+      }
+    }
+  }
+  if (patch.catalogs !== undefined) {
+    if (!patch.catalogs || typeof patch.catalogs !== 'object' || Array.isArray(patch.catalogs)) {
+      return 'Oggetto anagrafiche (catalogs) non valido.';
+    }
+    const allowedCatalogKeys = {
+      specie: 'nome',
+      destinatari: 'nome',
+      fornitoriZone: 'zona',
+      sigleDdr: 'sigla',
+    };
+    for (const [k, v] of Object.entries(patch.catalogs)) {
+      if (!Object.prototype.hasOwnProperty.call(allowedCatalogKeys, k)) {
+        return `Catalogo anagrafico "${k}" non riconosciuto.`;
+      }
+      const reqField = allowedCatalogKeys[k];
+      if (
+        !Array.isArray(v) ||
+        v.length > 5000 ||
+        v.some((item) => !item || typeof item !== 'object' || Array.isArray(item) || typeof item[reqField] !== 'string')
+      ) {
+        return `Struttura voci non valida nel catalogo "${k}".`;
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Valida rigorosamente il nome di un file di backup dentro dataDir/backup/ (S6),
  * bloccando path traversal ("..", "/", "\\"), byte di controllo, estensioni non-.json e symlink esterni.
@@ -1085,6 +1197,9 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
   const requestHandler = async (req, res) => {
     applySecurityHeaders(res);
     try {
+      if (typeof req.url !== 'string' || req.url.length > MAX_URL_LENGTH) {
+        return sendJson(res, 400, { ok: false, error: 'URL della richiesta troppo lungo o non valido.' });
+      }
       const hostName = parseHostHeaderName(req.headers.host);
       if (hostName === null) {
         return sendJson(res, 400, { error: 'Richiesta non valida: intestazione Host non valida.' });
@@ -1465,13 +1580,37 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const type = volRolloverMatch[1];
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const payload = await readJsonObject(req, { optional: true });
+        let validatedPages = null;
+        if (
+          payload.pagineNuovoVolume !== undefined &&
+          payload.pagineNuovoVolume !== null &&
+          payload.pagineNuovoVolume !== ''
+        ) {
+          validatedPages = parseBoundedNumber(payload.pagineNuovoVolume, 'pagineNuovoVolume', {
+            min: 1,
+            max: 2000,
+            integer: true,
+          });
+        }
+        if (
+          payload.modalitaNumerazione !== undefined &&
+          payload.modalitaNumerazione !== null &&
+          payload.modalitaNumerazione !== '' &&
+          payload.modalitaNumerazione !== 'continua' &&
+          payload.modalitaNumerazione !== 'riparti_da_1'
+        ) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: "Modalità di numerazione non valida (ammessi 'riparti_da_1' oppure 'continua').",
+          });
+        }
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
           ensureVolumesAndRowLinks(state, appConfig);
           const { closedVolume, newVolume } = rolloverToNextVolume(state, type, {
             config: appConfig,
-            pagineNuovoVolume: payload.pagineNuovoVolume,
+            pagineNuovoVolume: validatedPages,
             modalitaNumerazione: payload.modalitaNumerazione,
             operatore,
             noteChiusura: payload.noteChiusura || '',
@@ -1584,9 +1723,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
       // API: Quadratura dedicata
       if (req.method === 'GET' && pathname === '/api/quadratura') {
-        const sogliaParam = urlObj.searchParams.has('sogliaGiorni')
-          ? Number(urlObj.searchParams.get('sogliaGiorni'))
-          : undefined;
+        const sogliaParam = parseOptionalSogliaGiorni(urlObj.searchParams);
         const filteredCdm = filterRegisterRows(state.cdmRows, urlObj.searchParams);
         const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
         const report = computeQuadratura(filteredCdm, filteredCsm, {
@@ -1808,11 +1945,9 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'admin').ok) return;
         const patch = await readJsonObject(req);
-        if (patch.cdmRows !== undefined || patch.csmRows !== undefined) {
-          return sendJson(res, 400, {
-            error:
-              'La sovrascrittura massiva delle righe non è consentita per tutela del registro. Usa le API dedicate alle singole registrazioni.',
-          });
+        const stateErr = validateStatePatch(patch);
+        if (stateErr) {
+          return sendJson(res, 400, { ok: false, error: stateErr });
         }
         const operatore = resolveOperatore(req, patch) || 'Operatore';
         return await withStoreLock(dataDir, async () => {
@@ -3205,15 +3340,18 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const formatoCarta = urlObj.searchParams.has('formatoCarta')
           ? normalizeFormatoCarta(urlObj.searchParams.get('formatoCarta'), defaultFormato)
           : defaultFormato;
-        const offsetMmX = urlObj.searchParams.has('offsetMmX')
-          ? Number(urlObj.searchParams.get('offsetMmX'))
-          : (prof?.offsetMmX ?? 0);
-        const offsetMmY = urlObj.searchParams.has('offsetMmY')
-          ? Number(urlObj.searchParams.get('offsetMmY'))
-          : (prof?.offsetMmY ?? 0);
-        const scalaPercent = urlObj.searchParams.has('scalaPercent')
-          ? Number(urlObj.searchParams.get('scalaPercent'))
-          : (prof?.scalaPercent ?? 100);
+        const offsetMmX =
+          urlObj.searchParams.has('offsetMmX') && urlObj.searchParams.get('offsetMmX').trim() !== ''
+            ? parseBoundedNumber(urlObj.searchParams.get('offsetMmX'), 'offsetMmX', { min: -100, max: 100 })
+            : (prof?.offsetMmX ?? 0);
+        const offsetMmY =
+          urlObj.searchParams.has('offsetMmY') && urlObj.searchParams.get('offsetMmY').trim() !== ''
+            ? parseBoundedNumber(urlObj.searchParams.get('offsetMmY'), 'offsetMmY', { min: -100, max: 100 })
+            : (prof?.offsetMmY ?? 0);
+        const scalaPercent =
+          urlObj.searchParams.has('scalaPercent') && urlObj.searchParams.get('scalaPercent').trim() !== ''
+            ? parseBoundedNumber(urlObj.searchParams.get('scalaPercent'), 'scalaPercent', { min: 25, max: 250 })
+            : (prof?.scalaPercent ?? 100);
         const nomeProfilo = urlObj.searchParams.get('nomeProfilo') || prof?.nome || 'Calibrazione Manuale';
 
         const pdfBuf = generateCalibrationPdf({
@@ -3256,9 +3394,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
       // API: Genera PDF Report Quadratura
       if (pathname === '/api/pdf/quadratura' && req.method === 'GET') {
-        const sogliaParam = urlObj.searchParams.has('sogliaGiorni')
-          ? Number(urlObj.searchParams.get('sogliaGiorni'))
-          : undefined;
+        const sogliaParam = parseOptionalSogliaGiorni(urlObj.searchParams);
         const filteredCdm = filterRegisterRows(state.cdmRows, urlObj.searchParams);
         const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
         const report = computeQuadratura(filteredCdm, filteredCsm, {
@@ -3376,9 +3512,16 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               opts[boolKey] = urlObj.searchParams.get(boolKey) === 'true';
             }
           }
-          for (const numKey of ['startPageNumber', 'minTablePages', 'offsetMmX', 'offsetMmY', 'scalaPercent']) {
-            if (urlObj.searchParams.has(numKey)) {
-              opts[numKey] = Number(urlObj.searchParams.get(numKey));
+          const pdfNumRules = {
+            startPageNumber: { min: 1, max: 100000, integer: true },
+            minTablePages: { min: 1, max: 200, integer: true },
+            offsetMmX: { min: -100, max: 100, integer: false },
+            offsetMmY: { min: -100, max: 100, integer: false },
+            scalaPercent: { min: 25, max: 250, integer: false },
+          };
+          for (const [numKey, rule] of Object.entries(pdfNumRules)) {
+            if (urlObj.searchParams.has(numKey) && urlObj.searchParams.get(numKey).trim() !== '') {
+              opts[numKey] = parseBoundedNumber(urlObj.searchParams.get(numKey), numKey, rule);
             }
           }
           if (urlObj.searchParams.has('formatoCarta')) {
@@ -3421,9 +3564,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
       // API: Export CSV per Quadratura
       if (pathname === '/api/export-csv/quadratura' && req.method === 'GET') {
-        const sogliaParam = urlObj.searchParams.has('sogliaGiorni')
-          ? Number(urlObj.searchParams.get('sogliaGiorni'))
-          : undefined;
+        const sogliaParam = parseOptionalSogliaGiorni(urlObj.searchParams);
         const filteredCdm = filterRegisterRows(state.cdmRows, urlObj.searchParams);
         const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
         const report = computeQuadratura(filteredCdm, filteredCsm, {

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import net from 'net';
 import { DEFAULT_DATA_DIR, atomicWriteText, atomicWriteTextSync } from './store.mjs';
 
 /**
@@ -205,6 +206,10 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
 
   if (!Number.isInteger(portaPreferita) || portaPreferita < 1024 || portaPreferita > 65535) {
     errors['rete.portaPreferita'] = 'La porta di rete deve essere un intero compreso tra 1024 e 65535.';
+  }
+  if (net.isIP(lanBindHost) === 0) {
+    errors['rete.lanBindHost'] =
+      'Indirizzo IP di ascolto LAN non valido (usa 0.0.0.0 o un indirizzo IP valido della scheda di rete).';
   }
 
   const rete = {
