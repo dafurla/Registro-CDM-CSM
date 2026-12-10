@@ -823,6 +823,105 @@ function sanitizeOperatoreName(raw) {
   return cleaned;
 }
 
+function normalizeFormatoCarta(rawVal, fallback = 'a3') {
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    return fallback;
+  }
+  const clean = String(rawVal).trim().toLowerCase();
+  if (clean !== 'a3' && clean !== 'a4') {
+    throw new HttpRequestError(400, "Formato carta non valido: sono ammessi solo 'a3' oppure 'a4'.");
+  }
+  return clean;
+}
+
+/**
+ * Valida rigorosamente il nome di un file di backup dentro dataDir/backup/ (S6),
+ * bloccando path traversal ("..", "/", "\\"), byte di controllo, estensioni non-.json e symlink esterni.
+ */
+function resolveSafeBackupFile(dataDir, rawName) {
+  if (typeof rawName !== 'string') {
+    throw new HttpRequestError(400, 'Nome file di backup non valido.');
+  }
+  const name = rawName.trim();
+  if (
+    !name ||
+    name.length > 180 ||
+    name === '.' ||
+    name === '..' ||
+    name.includes('..') ||
+    name.includes('/') ||
+    name.includes('\\') ||
+    /[\u0000-\u001F\u007F]/.test(name) ||
+    path.basename(name) !== name ||
+    !name.toLowerCase().endsWith('.json')
+  ) {
+    throw new HttpRequestError(400, 'Nome file di backup non valido.');
+  }
+
+  const backupDir = path.resolve(dataDir, 'backup');
+  const fullPath = path.resolve(backupDir, name);
+  if (!fullPath.startsWith(backupDir + path.sep)) {
+    throw new HttpRequestError(400, 'Percorso file di backup non consentito.');
+  }
+  if (!fs.existsSync(fullPath)) {
+    return { safeName: name, fullPath: null };
+  }
+  const lst = fs.lstatSync(fullPath);
+  if (!lst.isFile() || lst.isSymbolicLink()) {
+    throw new HttpRequestError(400, 'File di backup non valido.');
+  }
+  const realBackupDir = fs.realpathSync(backupDir);
+  const realFull = fs.realpathSync(fullPath);
+  if (!realFull.startsWith(realBackupDir + path.sep)) {
+    throw new HttpRequestError(400, 'Percorso file di backup non consentito.');
+  }
+  return { safeName: name, fullPath: realFull };
+}
+
+/**
+ * Risolve in modo sicuro un file statico dentro PUBLIC_DIR (S6):
+ * rifiuta percent-encoding malformati o byte nulli con 400, blocca traversal/dotfiles/symlink con null (404).
+ */
+function resolveSafePublicFile(rawPathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    throw new HttpRequestError(400, 'Percorso URL non valido.');
+  }
+  if (decoded.includes('\u0000')) {
+    throw new HttpRequestError(400, 'Percorso URL non valido.');
+  }
+  if (decoded.includes('\\')) {
+    return null;
+  }
+  const rel = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  if (!rel) return null;
+  const segments = rel.split('/');
+  if (segments.some((s) => !s || s === '.' || s === '..' || s.startsWith('.'))) {
+    return null;
+  }
+
+  const publicRoot = path.resolve(PUBLIC_DIR);
+  const candidate = path.resolve(publicRoot, rel);
+  if (!candidate.startsWith(publicRoot + path.sep)) {
+    return null;
+  }
+  if (!fs.existsSync(candidate)) {
+    return null;
+  }
+  const lst = fs.lstatSync(candidate);
+  if (!lst.isFile() || lst.isSymbolicLink()) {
+    return null;
+  }
+  const realPublic = fs.realpathSync(publicRoot);
+  const realCandidate = fs.realpathSync(candidate);
+  if (!realCandidate.startsWith(realPublic + path.sep)) {
+    return null;
+  }
+  return realCandidate;
+}
+
 function extractOperatore(req, payload = {}) {
   const fromBody = sanitizeOperatoreName(payload?.operatore ?? payload?._operatore ?? '');
   if (fromBody) return fromBody;
@@ -1498,10 +1597,9 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const payload = await readJsonObject(req, { maxBytes: MAX_ARCHIVE_BODY_BYTES });
         let parsedArchive = null;
         let sourceName = 'File selezionato';
-        if (payload.backupFileName) {
-          const safeName = path.basename(String(payload.backupFileName));
-          const fullPath = path.join(dataDir, 'backup', safeName);
-          if (!fs.existsSync(fullPath)) {
+        if (payload.backupFileName !== undefined && payload.backupFileName !== null && payload.backupFileName !== '') {
+          const { safeName, fullPath } = resolveSafeBackupFile(dataDir, payload.backupFileName);
+          if (!fullPath) {
             return sendJson(res, 404, { error: `Backup "${safeName}" non trovato nella cartella data/backup/.` });
           }
           try {
@@ -1545,16 +1643,19 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         let archiveSourceObj = bodyObj;
         let sourceName = 'File caricato';
 
-        if (bodyObj && (bodyObj.backupFileName || typeof bodyObj.rawJson === 'string')) {
+        if (
+          bodyObj &&
+          ((bodyObj.backupFileName !== undefined && bodyObj.backupFileName !== null && bodyObj.backupFileName !== '') ||
+            typeof bodyObj.rawJson === 'string')
+        ) {
           if (bodyObj.confirmed !== true) {
             return sendJson(res, 400, {
               error: 'Conferma esplicita richiesta dopo la visualizzazione dell’anteprima del backup.',
             });
           }
-          if (bodyObj.backupFileName) {
-            const safeName = path.basename(String(bodyObj.backupFileName));
-            const fullPath = path.join(dataDir, 'backup', safeName);
-            if (!fs.existsSync(fullPath)) {
+          if (bodyObj.backupFileName !== undefined && bodyObj.backupFileName !== null && bodyObj.backupFileName !== '') {
+            const { safeName, fullPath } = resolveSafeBackupFile(dataDir, bodyObj.backupFileName);
+            if (!fullPath) {
               return sendJson(res, 404, { error: `Backup "${safeName}" non trovato.` });
             }
             try {
@@ -3015,7 +3116,10 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       if (pathname === '/api/pdf/calibrazione' && req.method === 'GET') {
         const profileId = urlObj.searchParams.get('profileId') || '';
         const prof = (state.profiliStampante || []).find((p) => p.id === profileId);
-        const formatoCarta = urlObj.searchParams.get('formatoCarta') || prof?.formatoCarta || 'a3';
+        const defaultFormato = prof?.formatoCarta === 'a4' ? 'a4' : 'a3';
+        const formatoCarta = urlObj.searchParams.has('formatoCarta')
+          ? normalizeFormatoCarta(urlObj.searchParams.get('formatoCarta'), defaultFormato)
+          : defaultFormato;
         const offsetMmX = urlObj.searchParams.has('offsetMmX')
           ? Number(urlObj.searchParams.get('offsetMmX'))
           : (prof?.offsetMmX ?? 0);
@@ -3155,6 +3259,9 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           if (Array.isArray(body.rows)) rowsToRender = body.rows;
           if (body.options && typeof body.options === 'object' && !Array.isArray(body.options)) {
             opts = { ...opts, ...body.options };
+            if (body.options.formatoCarta !== undefined) {
+              opts.formatoCarta = normalizeFormatoCarta(body.options.formatoCarta, 'a3');
+            }
           }
         } else {
           const isOnlyUnprinted = urlObj.searchParams.get('onlyUnprinted') === 'true';
@@ -3189,7 +3296,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             }
           }
           if (urlObj.searchParams.has('formatoCarta')) {
-            opts.formatoCarta = urlObj.searchParams.get('formatoCarta');
+            opts.formatoCarta = normalizeFormatoCarta(urlObj.searchParams.get('formatoCarta'), 'a3');
           }
         }
 
@@ -3286,19 +3393,22 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         return res.end(data);
       }
 
-      // Static files from public/
-      let relPath = pathname === '/' ? '/index.html' : pathname;
-      relPath = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
-      const filePath = path.join(PUBLIC_DIR, relPath);
-      if (filePath.startsWith(PUBLIC_DIR) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-        const ext = path.extname(filePath).toLowerCase();
-        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-        if (ext === '.html') {
-          res.setHeader('Content-Security-Policy', PAGE_CONTENT_SECURITY_POLICY);
-          res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+      // Static files from public/ (solo GET / HEAD)
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        const filePath = resolveSafePublicFile(pathname);
+        if (filePath) {
+          const ext = path.extname(filePath).toLowerCase();
+          const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+          if (ext === '.html') {
+            res.setHeader('Content-Security-Policy', PAGE_CONTENT_SECURITY_POLICY);
+            res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+          }
+          res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
+          if (req.method === 'HEAD') {
+            return res.end();
+          }
+          return fs.createReadStream(filePath).pipe(res);
         }
-        res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
-        return fs.createReadStream(filePath).pipe(res);
       }
 
       sendJson(res, 404, { error: 'Risorsa non trovata' });
