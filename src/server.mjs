@@ -160,6 +160,68 @@ function isHostAllowedWithoutAuth(hostName) {
   return net.isIP(hostName) !== 0;
 }
 
+/**
+ * Protezione anti-CSRF (S3): verifica che le richieste mutanti (e le chiamate /api/* con Origin)
+ * provengano dalla stessa origine del server quando il browser invia Origin, Referer o Sec-Fetch-Site.
+ * Restituisce null se la richiesta è autorizzata, oppure il messaggio d'errore in italiano per 403.
+ */
+function checkSameOriginError(req, pathname, isHttps = false) {
+  const method = String(req.method || 'GET').toUpperCase();
+  const isSafeMethod = method === 'GET' || method === 'HEAD' || method === 'OPTIONS';
+  const expectedScheme = isHttps ? 'https:' : 'http:';
+
+  let expectedHost = '';
+  const rawHost = String(req.headers.host || '').trim();
+  if (rawHost) {
+    try {
+      expectedHost = new URL(`${expectedScheme}//${rawHost}`).host.toLowerCase();
+    } catch {
+      return 'Richiesta rifiutata: intestazione Host non valida.';
+    }
+  }
+
+  const matchesExpectedOrigin = (candidateUrlStr) => {
+    if (!expectedHost) return false;
+    try {
+      const parsed = new URL(candidateUrlStr);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      if (isHttps && parsed.protocol !== 'https:') return false;
+      return parsed.host.toLowerCase() === expectedHost;
+    } catch {
+      return false;
+    }
+  };
+
+  const originHdr = req.headers.origin;
+  if (typeof originHdr === 'string' && originHdr.trim() !== '') {
+    if (!isSafeMethod || pathname.startsWith('/api/')) {
+      if (!matchesExpectedOrigin(originHdr.trim())) {
+        return 'Richiesta rifiutata: origine (Origin) non autorizzata.';
+      }
+    }
+  }
+
+  if (!isSafeMethod) {
+    const secFetchSite = req.headers['sec-fetch-site'];
+    if (typeof secFetchSite === 'string' && secFetchSite.trim().toLowerCase() === 'cross-site') {
+      return 'Richiesta cross-site non consentita.';
+    }
+
+    const refererHdr = req.headers.referer;
+    if (
+      (typeof originHdr !== 'string' || originHdr.trim() === '') &&
+      typeof refererHdr === 'string' &&
+      refererHdr.trim() !== ''
+    ) {
+      if (!matchesExpectedOrigin(refererHdr.trim())) {
+        return 'Richiesta rifiutata: provenienza (Referer) non autorizzata.';
+      }
+    }
+  }
+
+  return null;
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -711,6 +773,11 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
       const urlObj = new URL(req.url, 'http://127.0.0.1');
       const pathname = urlObj.pathname;
+
+      const csrfErr = checkSameOriginError(req, pathname, isHttps);
+      if (csrfErr) {
+        return sendJson(res, 403, { ok: false, error: csrfErr });
+      }
 
       // Healthcheck per avvio .bat e monitoraggio locale
       if (req.method === 'GET' && pathname === '/health') {
