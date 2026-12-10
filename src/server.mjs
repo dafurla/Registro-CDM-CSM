@@ -222,12 +222,29 @@ function checkSameOriginError(req, pathname, isHttps = false) {
   return null;
 }
 
+const MAX_JSON_BODY_BYTES = 512 * 1024; // 512 KB per API ordinarie
+const MAX_ARCHIVE_BODY_BYTES = 25 * 1024 * 1024; // 25 MB per backup/ripristino e PDF custom
+const HARD_DRAIN_LIMIT_BYTES = MAX_ARCHIVE_BODY_BYTES + 1024 * 1024;
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 class HttpRequestError extends Error {
-  constructor(statusCode, message) {
+  constructor(statusCode, message, { closeConnection = false } = {}) {
     super(message);
     this.name = 'HttpRequestError';
     this.statusCode = statusCode;
+    this.closeConnection = closeConnection;
   }
+}
+
+function safeJsonParse(rawText) {
+  return JSON.parse(rawText, (key, value) => (FORBIDDEN_JSON_KEYS.has(key) ? undefined : value));
+}
+
+function applyServerTimeouts(srv) {
+  srv.headersTimeout = 15_000;
+  srv.requestTimeout = 30_000;
+  srv.keepAliveTimeout = 5_000;
+  return srv;
 }
 
 function isJsonContentType(req) {
@@ -263,20 +280,90 @@ function checkApiContentTypeError(req, pathname) {
   return null;
 }
 
-function readBody(req) {
+function drainBeforeReject(req, err, reject) {
+  let drained = 0;
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    reject(err);
+  };
+  req.on('data', (chunk) => {
+    drained += chunk.length;
+    if (drained > HARD_DRAIN_LIMIT_BYTES) {
+      finish();
+      try {
+        req.destroy();
+      } catch {}
+    }
+  });
+  req.once('end', finish);
+  req.once('close', finish);
+  req.once('error', finish);
+  req.resume();
+}
+
+function readBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
   return new Promise((resolve, reject) => {
+    const clHdr = req.headers['content-length'];
+    if (typeof clHdr === 'string' && clHdr.trim() !== '') {
+      const declared = Number(clHdr);
+      if (!Number.isInteger(declared) || declared < 0) {
+        drainBeforeReject(
+          req,
+          new HttpRequestError(400, 'Intestazione Content-Length non valida.', { closeConnection: true }),
+          reject
+        );
+        return;
+      }
+      if (declared > maxBytes) {
+        if (declared > HARD_DRAIN_LIMIT_BYTES) {
+          reject(new HttpRequestError(400, 'Corpo della richiesta troppo grande.', { closeConnection: true }));
+          return;
+        }
+        drainBeforeReject(req, new HttpRequestError(400, 'Corpo della richiesta troppo grande.'), reject);
+        return;
+      }
+    }
+
     const chunks = [];
     let total = 0;
+    let settled = false;
+    let tooLarge = false;
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
-      if (total > 25 * 1024 * 1024) {
-        reject(new Error('Payload troppo grande'));
-        req.destroy();
+      if (tooLarge) {
+        if (total > HARD_DRAIN_LIMIT_BYTES) {
+          settled = true;
+          reject(new HttpRequestError(400, 'Corpo della richiesta troppo grande.', { closeConnection: true }));
+          try {
+            req.destroy();
+          } catch {}
+        }
+        return;
+      }
+      if (total > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0; // rilascia subito il buffer parziale senza accumulare in RAM
+        if (total > HARD_DRAIN_LIMIT_BYTES) {
+          settled = true;
+          reject(new HttpRequestError(400, 'Corpo della richiesta troppo grande.', { closeConnection: true }));
+          try {
+            req.destroy();
+          } catch {}
+        }
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      if (tooLarge) {
+        reject(new HttpRequestError(400, 'Corpo della richiesta troppo grande.'));
+        return;
+      }
       if (total > 0 && !isJsonContentType(req)) {
         reject(
           new HttpRequestError(
@@ -288,8 +375,37 @@ function readBody(req) {
       }
       resolve(Buffer.concat(chunks).toString('utf8'));
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
+}
+
+async function readJsonObject(req, { optional = false, maxBytes = MAX_JSON_BODY_BYTES } = {}) {
+  if (!optional && !isJsonContentType(req)) {
+    throw new HttpRequestError(
+      415,
+      'Tipo di contenuto non supportato: è richiesto Content-Type application/json.'
+    );
+  }
+  const raw = await readBody(req, maxBytes);
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    if (optional) return {};
+    throw new HttpRequestError(400, 'Corpo JSON mancante nella richiesta.');
+  }
+  let parsed;
+  try {
+    parsed = safeJsonParse(trimmed);
+  } catch {
+    throw new HttpRequestError(400, 'Payload JSON malformato o non valido.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new HttpRequestError(400, 'Formato JSON non valido: atteso un oggetto JSON.');
+  }
+  return parsed;
 }
 
 function sendJson(res, status, payload) {
@@ -697,16 +813,28 @@ function buildStatsCsv(stats, filterLabel = '') {
   return '\uFEFF' + rows.join('\r\n');
 }
 
+function sanitizeOperatoreName(raw) {
+  const cleaned = String(raw ?? '')
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+    .trim();
+  if (cleaned.length > 120) {
+    throw new HttpRequestError(400, 'Nome operatore troppo lungo (massimo 120 caratteri).');
+  }
+  return cleaned;
+}
+
 function extractOperatore(req, payload = {}) {
-  const fromBody = String(payload?.operatore ?? payload?._operatore ?? '').trim();
+  const fromBody = sanitizeOperatoreName(payload?.operatore ?? payload?._operatore ?? '');
   if (fromBody) return fromBody;
   const hdr = req.headers['x-operatore'];
   if (typeof hdr === 'string' && hdr.trim()) {
+    let decoded = hdr.trim();
     try {
-      return decodeURIComponent(hdr.trim());
+      decoded = decodeURIComponent(decoded);
     } catch {
-      return hdr.trim();
+      // mantiene il testo grezzo se non è percent-encoded
     }
+    return sanitizeOperatoreName(decoded);
   }
   return '';
 }
@@ -858,7 +986,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (users.length > 0) {
           return sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' });
         }
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, users);
         if (!val.ok) return sendJson(res, 422, { error: val.error });
 
@@ -890,7 +1018,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             error: `Troppi tentativi di accesso errati. Riprova tra ${rl.retryAfterSec} secondi.`,
           });
         }
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const uname = String(payload.username ?? '').trim().toLowerCase();
         const pwd = String(payload.password ?? '');
         const found = users.find((u) => u.username === uname && u.attivo !== false);
@@ -962,8 +1090,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       // --- API VERIFICA PASSWORD DI FORZATURA REGISTRO UFFICIALE ("CLAM") ---
       const FORZATURA_PASSWORD = 'CLAM';
       if (pathname === '/api/forzatura/verify' && req.method === 'POST') {
-        const raw = await readBody(req);
-        const payload = raw ? JSON.parse(raw) : {};
+        const payload = await readJsonObject(req, { optional: true });
         const neededPerm =
           payload.registro === 'csm'
             ? 'write_csm'
@@ -1007,7 +1134,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         }
         if (req.method === 'PUT') {
           if (!requireAccess(req, res, 'admin').ok) return;
-          const payload = JSON.parse(await readBody(req));
+          const payload = await readJsonObject(req);
           const val = validateAndNormalizeConfig(payload, appConfig);
           if (!val.ok) {
             return sendJson(res, 422, {
@@ -1072,7 +1199,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           return sendJson(res, 200, { ok: true, users: users.map(sanitizeUser) });
         }
         if (req.method === 'POST') {
-          const payload = JSON.parse(await readBody(req));
+          const payload = await readJsonObject(req);
           const val = validateNewUserPayload(payload, users);
           if (!val.ok) return sendJson(res, 422, { ok: false, error: val.error });
           const operatore = resolveOperatore(req, payload) || 'Amministratore';
@@ -1098,7 +1225,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       if (userItemMatch && req.method === 'PATCH') {
         if (!requireAccess(req, res, 'admin').ok) return;
         const targetId = userItemMatch[1];
-        const patch = JSON.parse(await readBody(req));
+        const patch = await readJsonObject(req);
         const operatore = resolveOperatore(req, patch) || 'Amministratore';
 
         return await withStoreLock(dataDir, async () => {
@@ -1163,7 +1290,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         const type = volRolloverMatch[1];
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
-        const payload = JSON.parse((await readBody(req)) || '{}');
+        const payload = await readJsonObject(req, { optional: true });
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
@@ -1211,7 +1338,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'admin').ok) return;
         const volId = volStatusMatch[1];
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Amministratore';
 
         return await withStoreLock(dataDir, async () => {
@@ -1368,7 +1495,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       }
 
       if (req.method === 'POST' && pathname === '/api/backups/preview') {
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req, { maxBytes: MAX_ARCHIVE_BODY_BYTES });
         let parsedArchive = null;
         let sourceName = 'File selezionato';
         if (payload.backupFileName) {
@@ -1377,13 +1504,17 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           if (!fs.existsSync(fullPath)) {
             return sendJson(res, 404, { error: `Backup "${safeName}" non trovato nella cartella data/backup/.` });
           }
-          parsedArchive = JSON.parse(await fs.promises.readFile(fullPath, 'utf8'));
+          try {
+            parsedArchive = safeJsonParse(await fs.promises.readFile(fullPath, 'utf8'));
+          } catch {
+            return sendJson(res, 400, { error: `Il backup "${safeName}" non contiene un JSON valido.` });
+          }
           sourceName = safeName;
         } else if (typeof payload.rawJson === 'string') {
           try {
-            parsedArchive = JSON.parse(payload.rawJson);
-          } catch (err) {
-            return sendJson(res, 400, { error: `Il file selezionato non è un JSON valido: ${err.message}` });
+            parsedArchive = safeJsonParse(payload.rawJson);
+          } catch {
+            return sendJson(res, 400, { error: 'Il file selezionato non contiene un JSON valido.' });
           }
           sourceName = payload.sourceName || 'File JSON esterno';
         } else {
@@ -1409,13 +1540,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       // API: Ripristino esplicito / guidato da backup JSON (da data/backup/ o file caricato, 3.7)
       if (req.method === 'POST' && pathname === '/api/restore-backup') {
         if (!requireAccess(req, res, 'admin').ok) return;
-        const raw = await readBody(req);
-        let bodyObj;
-        try {
-          bodyObj = JSON.parse(raw);
-        } catch (parseErr) {
-          return sendJson(res, 400, { error: `File di backup non valido: ${parseErr.message}` });
-        }
+        const bodyObj = await readJsonObject(req, { maxBytes: MAX_ARCHIVE_BODY_BYTES });
 
         let archiveSourceObj = bodyObj;
         let sourceName = 'File caricato';
@@ -1433,17 +1558,17 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               return sendJson(res, 404, { error: `Backup "${safeName}" non trovato.` });
             }
             try {
-              archiveSourceObj = JSON.parse(await fs.promises.readFile(fullPath, 'utf8'));
+              archiveSourceObj = safeJsonParse(await fs.promises.readFile(fullPath, 'utf8'));
               sourceName = safeName;
-            } catch (err) {
-              return sendJson(res, 400, { error: `Backup "${safeName}" danneggiato: ${err.message}` });
+            } catch {
+              return sendJson(res, 400, { error: `Backup "${safeName}" danneggiato o non valido.` });
             }
           } else {
             try {
-              archiveSourceObj = JSON.parse(bodyObj.rawJson);
+              archiveSourceObj = safeJsonParse(bodyObj.rawJson);
               sourceName = bodyObj.sourceName || 'File JSON esterno';
-            } catch (err) {
-              return sendJson(res, 400, { error: `File di backup non valido: ${err.message}` });
+            } catch {
+              return sendJson(res, 400, { error: 'File di backup non valido.' });
             }
           }
         }
@@ -1504,8 +1629,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       if (req.method === 'PUT' && pathname === '/api/state') {
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'admin').ok) return;
-        const raw = await readBody(req);
-        const patch = JSON.parse(raw);
+        const patch = await readJsonObject(req);
         if (patch.cdmRows !== undefined || patch.csmRows !== undefined) {
           return sendJson(res, 400, {
             error:
@@ -1548,7 +1672,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'admin').ok) return;
         const catType = catCollectionMatch[1];
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
@@ -1621,7 +1745,8 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'admin').ok) return;
         const [, catType, itemId] = catItemMatch;
-        const operatore = resolveOperatore(req, {}) || 'Operatore';
+        const patch = req.method === 'PATCH' ? await readJsonObject(req) : null;
+        const operatore = resolveOperatore(req, patch || {}) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
           syncCatalogsAndFlatArrays(state);
@@ -1651,7 +1776,6 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           }
 
           // PATCH: disattiva / riattiva o aggiorna campi descrittivi
-          const patch = JSON.parse(await readBody(req));
           if (patch.attivo !== undefined) targetItem.attivo = Boolean(patch.attivo);
           if (patch.indirizzo !== undefined && catType === 'destinatari') {
             targetItem.indirizzo = String(patch.indirizzo).trim();
@@ -1677,7 +1801,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const type = addMatch[1];
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
@@ -2001,7 +2125,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const [, type, id] = annullaMatch;
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload);
         const motivo = String(payload.motivo || '').trim();
 
@@ -2152,15 +2276,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
 
         if (req.method === 'DELETE') {
-          const rawBody = await readBody(req);
-          let payload = {};
-          if (rawBody && rawBody.trim()) {
-            try {
-              payload = JSON.parse(rawBody);
-            } catch {
-              return sendJson(res, 400, { error: 'Payload JSON non valido.' });
-            }
-          }
+          const payload = await readJsonObject(req, { optional: true });
           const operatore = resolveOperatore(req, payload) || 'Operatore';
 
           return await withStoreLock(dataDir, async () => {
@@ -2234,7 +2350,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         }
 
         if (req.method === 'PUT') {
-          const payload = JSON.parse(await readBody(req));
+          const payload = await readJsonObject(req);
           const operatore = resolveOperatore(req, payload) || 'Operatore';
 
           return await withStoreLock(dataDir, async () => {
@@ -2413,7 +2529,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'write_cdm').ok) return;
         const cdmId = venditeAddMatch[1];
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
@@ -2544,8 +2660,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'write_cdm').ok) return;
         const [, cdmId, saleId] = venditeDelMatch;
-        const rawBody = await readBody(req);
-        const payload = rawBody && rawBody.trim() ? JSON.parse(rawBody) : {};
+        const payload = await readJsonObject(req, { optional: true });
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
@@ -2611,9 +2726,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         if (!ensureWritableOr409(res)) return;
         if (!requireAccess(req, res, 'write_csm').ok) return;
         const cdmId = transferMatch[1];
-        let payload = {};
-        const bodyStr = await readBody(req);
-        if (bodyStr) payload = JSON.parse(bodyStr);
+        const payload = await readJsonObject(req, { optional: true });
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await withStoreLock(dataDir, async () => {
@@ -2796,7 +2909,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const type = printConfirmMatch[1];
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload);
         const rowIds = Array.isArray(payload.rowIds) ? payload.rowIds : [];
 
@@ -2867,7 +2980,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const type = printReprintMatch[1];
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
-        const payload = JSON.parse(await readBody(req));
+        const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload);
         const motivo = String(payload.motivo || 'Ristampa riga su modulo').trim();
         const rowIds = Array.isArray(payload.rowIds) ? payload.rowIds.filter(Boolean) : [];
@@ -3038,9 +3151,11 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         }
 
         if (req.method === 'POST') {
-          const body = JSON.parse(await readBody(req));
+          const body = await readJsonObject(req, { maxBytes: MAX_ARCHIVE_BODY_BYTES });
           if (Array.isArray(body.rows)) rowsToRender = body.rows;
-          if (body.options) opts = { ...opts, ...body.options };
+          if (body.options && typeof body.options === 'object' && !Array.isArray(body.options)) {
+            opts = { ...opts, ...body.options };
+          }
         } else {
           const isOnlyUnprinted = urlObj.searchParams.get('onlyUnprinted') === 'true';
           const reprintParam = urlObj.searchParams.get('reprintIds');
@@ -3190,20 +3305,23 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
     } catch (err) {
       if (err instanceof HttpRequestError) {
         if (!res.headersSent) {
+          if (err.closeConnection) {
+            res.setHeader('Connection', 'close');
+          }
           sendJson(res, err.statusCode, { ok: false, error: err.message });
         }
         return;
       }
       console.error('Errore server:', err);
       if (!res.headersSent) {
-        sendJson(res, 500, { error: err.message || 'Errore interno del server' });
+        sendJson(res, 500, { error: 'Errore interno del server.' });
       }
     }
   };
 
   return {
     requestHandler,
-    server: http.createServer(requestHandler),
+    server: applyServerTimeouts(http.createServer(requestHandler)),
     setActivePort(p, h = '127.0.0.1') {
       activePort = p;
       activeHost = h;
@@ -3270,12 +3388,14 @@ export async function startServer({
 
   const app = createAppServer({ dataDir, isHttps: useHttps });
   const server = useHttps
-    ? https.createServer(
-        {
-          cert: fs.readFileSync(diskConfig.rete.https.certPath),
-          key: fs.readFileSync(diskConfig.rete.https.keyPath),
-        },
-        app.requestHandler
+    ? applyServerTimeouts(
+        https.createServer(
+          {
+            cert: fs.readFileSync(diskConfig.rete.https.certPath),
+            key: fs.readFileSync(diskConfig.rete.https.keyPath),
+          },
+          app.requestHandler
+        )
       )
     : app.server;
   const proto = useHttps ? 'https' : 'http';
