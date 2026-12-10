@@ -4,6 +4,13 @@ Tutte le evoluzioni del software sono state sviluppate mantenendo **zero dipende
 
 ---
 
+## [v1.2.0] — Sicurezza Applicativa, Integrità Sanitaria e Affidabilità Operativa
+
+### Aggiunto e Corretto
+- **Pacchettizzazione sicura di rilascio (`F0`, `scripts/build-release.mjs`):** script nativo zero-dipendenze (`npm run build:release`) che genera lo ZIP di distribuzione escludendo `.git/`, `node_modules/`, file `.tmp`/`*.corrotto*` e qualsiasi dato operativo reale in `data/*` (inclusi solo `data/.gitkeep` e `data/config.example.json`).
+
+---
+
 ## [Aggiornamento Operativo CLAM] — Eliminazione/Sostituzione Righe, Stampa Registro Ufficiale + Forzatura, Accodamento Lotti e Vendite Dirette DdT/Fattura
 
 ### Aggiunto e Modificato

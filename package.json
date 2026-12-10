@@ -11,6 +11,7 @@
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
     "migrate": "node src/migrate.mjs",
+    "build:release": "node scripts/build-release.mjs",
     "test": "node --test"
   }
 }
