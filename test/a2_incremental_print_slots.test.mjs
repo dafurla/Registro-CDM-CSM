@@ -183,7 +183,7 @@ test('A2 Blocco eliminazione prima di riga stampata (proposta storno), righe ann
       const delR1 = await fetch(`${base}/api/rows/cdm/${r1.row.id}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operatore: 'Anna' }),
+        body: JSON.stringify({ operatore: 'Anna', expectedVersion: r1.row.rowVersion }),
       });
       assert.equal(delR1.status, 409);
       const delOut = await delR1.json();
@@ -194,7 +194,11 @@ test('A2 Blocco eliminazione prima di riga stampata (proposta storno), righe ann
       const stornoR1 = await fetch(`${base}/api/rows/cdm/${r1.row.id}/annulla`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operatore: 'Anna', motivo: 'Bolla errata da annullare' }),
+        body: JSON.stringify({
+          operatore: 'Anna',
+          motivo: 'Bolla errata da annullare',
+          expectedVersion: r1.row.rowVersion,
+        }),
       });
       assert.equal(stornoR1.status, 200);
 

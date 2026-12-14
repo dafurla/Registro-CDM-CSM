@@ -1271,6 +1271,69 @@ export function createAppServer({
   const isAuthEnabled = () =>
     Boolean(appConfig.rete?.abilitaLan || appConfig.rete?.richiediAutenticazione);
 
+  const parseIfMatchHeaderVersion = (headerVal) => {
+    if (headerVal === undefined || headerVal === null) return undefined;
+    const raw = String(headerVal).trim();
+    if (!raw) return undefined;
+    const stripped = raw.replace(/^W\//i, '').trim().replace(/^"(.*)"$/, '$1').trim();
+    return stripped ? stripped : undefined;
+  };
+
+  const extractExpectedRowVersion = (req, payload, urlObj, rowId = null, { allowScalar = true } = {}) => {
+    if (
+      rowId &&
+      payload?.expectedVersions &&
+      typeof payload.expectedVersions === 'object' &&
+      !Array.isArray(payload.expectedVersions) &&
+      payload.expectedVersions[rowId] !== undefined &&
+      payload.expectedVersions[rowId] !== null &&
+      String(payload.expectedVersions[rowId]).trim() !== ''
+    ) {
+      return payload.expectedVersions[rowId];
+    }
+    if (!allowScalar) return undefined;
+    if (
+      payload &&
+      payload.expectedVersion !== undefined &&
+      payload.expectedVersion !== null &&
+      String(payload.expectedVersion).trim() !== ''
+    ) {
+      return payload.expectedVersion;
+    }
+    const ifMatch = parseIfMatchHeaderVersion(req.headers['if-match']);
+    if (ifMatch !== undefined) return ifMatch;
+    if (urlObj && urlObj.searchParams.has('expectedVersion')) {
+      const qv = urlObj.searchParams.get('expectedVersion').trim();
+      if (qv !== '') return qv;
+    }
+    return undefined;
+  };
+
+  const verifyMandatoryRowVersion = (req, res, payload, row, urlObj, { allowScalar = true } = {}) => {
+    const actualVersion = row.rowVersion || 1;
+    const rawExpected = extractExpectedRowVersion(req, payload, urlObj, row.id, { allowScalar });
+    if (rawExpected === undefined) {
+      sendJson(res, 428, {
+        ok: false,
+        code: 'VERSIONE_RICHIESTA',
+        currentVersion: actualVersion,
+        error: `Versione riga obbligatoria (expectedVersion o header If-Match) per operare sulla partita ${row.partita}.`,
+      });
+      return false;
+    }
+    const parsed = Number(rawExpected);
+    if (!Number.isInteger(parsed) || parsed !== actualVersion) {
+      sendJson(res, 409, {
+        ok: false,
+        code: 'CONFLITTO_VERSIONE',
+        currentVersion: actualVersion,
+        error: `Conflitto di modifica: la riga ${row.partita} è stata appena aggiornata da un altro operatore (versione attuale ${actualVersion}). L’elenco verrà ricaricato.`,
+      });
+      return false;
+    }
+    return true;
+  };
+
   const getAuthenticatedUser = (req) =>
     isAuthEnabled() ? authSessions.getSessionUser(req, users) : null;
 
@@ -2747,16 +2810,8 @@ export function createAppServer({
             );
           }
 
-          if (
-            payload.expectedVersion !== undefined &&
-            Number(payload.expectedVersion) !== (existing.rowVersion || 1)
-          ) {
-            return abort(
-              sendJson(res, 409, {
-                code: 'CONFLITTO_VERSIONE',
-                error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore. L’elenco verrà ricaricato.`,
-              })
-            );
+          if (!verifyMandatoryRowVersion(req, res, payload, existing, urlObj)) {
+            return abort();
           }
 
           if (existing.stato === 'ANNULLATA') {
@@ -2924,16 +2979,8 @@ export function createAppServer({
               );
             }
 
-            if (
-              payload.expectedVersion !== undefined &&
-              Number(payload.expectedVersion) !== (existing.rowVersion || 1)
-            ) {
-              return abort(
-                sendJson(res, 409, {
-                  code: 'CONFLITTO_VERSIONE',
-                  error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
-                })
-              );
+            if (!verifyMandatoryRowVersion(req, res, payload, existing, urlObj)) {
+              return abort();
             }
 
             if (existing.stampata === true) {
@@ -3023,16 +3070,8 @@ export function createAppServer({
               );
             }
 
-            if (
-              payload.expectedVersion !== undefined &&
-              Number(payload.expectedVersion) !== (existing.rowVersion || 1)
-            ) {
-              return abort(
-                sendJson(res, 409, {
-                  code: 'CONFLITTO_VERSIONE',
-                  error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
-                })
-              );
+            if (!verifyMandatoryRowVersion(req, res, payload, existing, urlObj)) {
+              return abort();
             }
 
             if (existing.stato === 'ANNULLATA') {
@@ -3224,6 +3263,9 @@ export function createAppServer({
               })
             );
           }
+          if (!verifyMandatoryRowVersion(req, res, payload, cdmRow, urlObj)) {
+            return abort();
+          }
           if (cdmRow.stato === 'ANNULLATA') {
             return abort(sendJson(res, 409, { error: 'Impossibile registrare vendite su una riga CDM annullata.' }));
           }
@@ -3366,6 +3408,9 @@ export function createAppServer({
               })
             );
           }
+          if (!verifyMandatoryRowVersion(req, res, payload, cdmRow, urlObj)) {
+            return abort();
+          }
 
           if (cdmRow.stampata === true) {
             const forz = evaluateInlineForzatura(req, res, payload);
@@ -3453,6 +3498,9 @@ export function createAppServer({
           }
           const cdmRow = draftState.cdmRows.find((r) => r.id === cdmId);
           if (!cdmRow) return abort(sendJson(res, 404, { error: 'Partita CDM non trovata' }));
+          if (!verifyMandatoryRowVersion(req, res, payload, cdmRow, urlObj)) {
+            return abort();
+          }
           if (cdmRow.stato === 'ANNULLATA') {
             return abort(
               sendJson(res, 409, {
@@ -3550,6 +3598,8 @@ export function createAppServer({
           }
 
           registerOperatoreInList(draftState, operatore);
+          const nowIso = new Date().toISOString();
+          const cdmPrima = structuredClone(cdmRow);
           const csmRow = {
             id: crypto.randomUUID(),
             ...valRes.normalized,
@@ -3557,14 +3607,16 @@ export function createAppServer({
             rowVersion: 1,
             stato: 'ATTIVA',
             stampata: false,
-            createdAt: new Date().toISOString(),
+            createdAt: nowIso,
             creatoDa: operatore,
           };
 
           if (!cdmRow.stampata && !String(cdmRow.alCsmNum || '').trim()) {
             cdmRow.alCsmNum = 'IT 41';
-            cdmRow.rowVersion = (cdmRow.rowVersion || 1) + 1;
           }
+          cdmRow.rowVersion = (cdmRow.rowVersion || 1) + 1;
+          cdmRow.updatedAt = nowIso;
+          cdmRow.modificatoDa = operatore;
 
           draftState.csmRows.push(csmRow);
           syncCatalogsAndFlatArrays(draftState);
@@ -3574,8 +3626,9 @@ export function createAppServer({
             registro: 'csm',
             idRiga: csmRow.id,
             partita: csmRow.partita,
-            prima: { cdmId: cdmRow.id, partitaCdm: cdmRow.partita },
+            prima: { cdmId: cdmRow.id, partitaCdm: cdmRow.partita, cdmPrima },
             dopo: structuredClone(csmRow),
+            dettagli: { cdmId: cdmRow.id, cdmDopo: structuredClone(cdmRow) },
           });
 
           return {
@@ -3583,6 +3636,7 @@ export function createAppServer({
               sendJson(res, 201, {
                 ok: true,
                 csmRow,
+                cdmRow,
                 cdmRows: committedState.cdmRows,
                 csmRows: committedState.csmRows,
                 warnings: valRes.warnings,
@@ -3756,10 +3810,18 @@ export function createAppServer({
           return sendJson(res, 400, { error: 'Specifica almeno una riga da ristampare.' });
         }
 
-        const targetSet = new Set(rowIds);
-        const targetPartite = state[listKey]
-          .filter((r) => targetSet.has(r.id))
-          .map((r) => r.partita);
+        const allowScalar = rowIds.length === 1;
+        const targetPartite = [];
+        for (const rId of rowIds) {
+          const targetRow = state[listKey].find((r) => r.id === rId);
+          if (!targetRow) {
+            return sendJson(res, 404, { ok: false, error: `Riga da ristampare non trovata (${rId}).` });
+          }
+          if (!verifyMandatoryRowVersion(req, res, payload, targetRow, urlObj, { allowScalar })) {
+            return;
+          }
+          targetPartite.push(targetRow.partita);
+        }
 
         await recordAuditEvents({
           utente: operatore,

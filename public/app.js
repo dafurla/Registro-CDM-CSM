@@ -28,6 +28,7 @@ let previewOpen = true;
 let saveSettingsTimer = null;
 let previewTimer = null;
 const rowEditTimers = new Map();
+const pendingRowDraftEdits = new Map(); // rowId -> { [fieldKey]: typedValue } conservati in caso di 409/428
 
 let uiTablePage = 0;
 const UI_ROWS_PER_PAGE = 155; // 5 fogli da 31 righe per vista: fluido anche oltre 50.000 righe
@@ -103,11 +104,24 @@ function ensureOperatoreOrAsk() {
   return op;
 }
 
-function apiHeaders() {
+function apiHeaders(extra = {}) {
   const op = getCurrentOperatore();
-  const h = { 'Content-Type': 'application/json' };
+  const h = { 'Content-Type': 'application/json', ...extra };
   if (op) h['X-Operatore'] = encodeURIComponent(op);
   return h;
+}
+
+function apiRowHeaders(row, extra = {}) {
+  const ver = row?.rowVersion || 1;
+  return apiHeaders({ 'If-Match': `"${ver}"`, ...extra });
+}
+
+function isVersionConflictResponse(res, out) {
+  return (
+    (res.status === 409 && out?.code === 'CONFLITTO_VERSIONE') ||
+    res.status === 428 ||
+    out?.code === 'VERSIONE_RICHIESTA'
+  );
 }
 
 function showToast(msg) {
@@ -2010,13 +2024,14 @@ async function executeDeleteOrReplaceRow(type, row, { isReplace = false, forcedP
     : `Confermi l’eliminazione definitiva della riga "${row.partita}" (${row.specie || ''} — ${row.quantitaIngresso || 0} Kg) dal Registro ${type.toUpperCase()}?`;
   if (!confirm(confirmMsg)) return;
 
+  const currentVer = row.rowVersion || 1;
   const res = await fetch(`/api/rows/${type}/${row.id}`, {
     method: 'DELETE',
-    headers: apiHeaders(),
+    headers: apiRowHeaders(row),
     body: JSON.stringify({
       operatore,
       perSostituzione: isReplace,
-      expectedVersion: row.rowVersion,
+      expectedVersion: currentVer,
       _passwordForzatura: pwd || undefined,
     }),
   });
@@ -2030,8 +2045,8 @@ async function executeDeleteOrReplaceRow(type, row, { isReplace = false, forcedP
     return;
   }
 
-  if (res.status === 409 && out.code === 'CONFLITTO_VERSIONE') {
-    showToast(`⚠️ ${out.error}`);
+  if (isVersionConflictResponse(res, out)) {
+    showToast(`⚠️ ${out.error || 'La riga è stata aggiornata da un altro operatore: stato ricaricato.'}`);
     await reloadFullState();
     return;
   }
@@ -2622,7 +2637,7 @@ function closeVenditeCdmModal() {
   document.getElementById('modalVenditeCdm').classList.add('hidden');
 }
 
-function renderVenditeCdmModalContent() {
+function renderVenditeCdmModalContent({ preserveForm = false } = {}) {
   if (!activeVenditeCdmRowId) return;
   const row = appState.cdmRows.find((r) => r.id === activeVenditeCdmRowId);
   if (!row) return;
@@ -2652,11 +2667,13 @@ function renderVenditeCdmModalContent() {
     </div>
   `;
 
-  document.getElementById('saleData').value = row.data || getLocalTodayYmd();
-  document.getElementById('saleQuantita').value = dispGrams > 0 ? formatGramsToIt(dispGrams) : '';
-  document.getElementById('saleNumDoc').value = '';
-  document.getElementById('saleDestinatario').value = '';
-  document.getElementById('saleErrorMsg').classList.add('hidden');
+  if (!preserveForm) {
+    document.getElementById('saleData').value = row.data || getLocalTodayYmd();
+    document.getElementById('saleQuantita').value = dispGrams > 0 ? formatGramsToIt(dispGrams) : '';
+    document.getElementById('saleNumDoc').value = '';
+    document.getElementById('saleDestinatario').value = '';
+    document.getElementById('saleErrorMsg').classList.add('hidden');
+  }
 
   const sales = Array.isArray(row.venditeDirette) ? row.venditeDirette : [];
   const linkedCsm = (appState.csmRows || []).filter(
@@ -2699,20 +2716,28 @@ function renderVenditeCdmModalContent() {
     btn.addEventListener('click', async () => {
       const saleId = btn.dataset.delCdmSale;
       const doRemove = async (forcedPwd = '') => {
-        const pwd = forcedPwd || unlockedPrintedRows.get(row.id) || '';
-        const res = await fetch(`/api/rows/cdm/${encodeURIComponent(row.id)}/vendite/${encodeURIComponent(saleId)}`, {
+        const freshRow = (appState?.cdmRows || []).find((r) => r.id === row.id) || row;
+        const pwd = forcedPwd || unlockedPrintedRows.get(freshRow.id) || '';
+        const res = await fetch(`/api/rows/cdm/${encodeURIComponent(freshRow.id)}/vendite/${encodeURIComponent(saleId)}`, {
           method: 'DELETE',
-          headers: apiHeaders(),
+          headers: apiRowHeaders(freshRow),
           body: JSON.stringify({
             operatore: getCurrentOperatore() || 'Operatore',
+            expectedVersion: freshRow.rowVersion || 1,
             ...(pwd ? { _passwordForzatura: pwd } : {}),
           }),
         });
         const out = await res.json();
         if (res.status === 409 && out.code === 'RIGA_STAMPATA_UFFICIALE') {
-          openForzaturaClamModal('cdm', row, async (verifiedPwd) => {
+          openForzaturaClamModal('cdm', freshRow, async (verifiedPwd) => {
             await doRemove(verifiedPwd);
           });
+          return;
+        }
+        if (isVersionConflictResponse(res, out)) {
+          showToast(`⚠️ ${out.error || 'Partita aggiornata da un altro operatore: elenco ricaricato.'}`);
+          await reloadFullState();
+          renderVenditeCdmModalContent({ preserveForm: true });
           return;
         }
         if (!res.ok || !out.ok) {
@@ -3107,6 +3132,12 @@ function bindGlobalEvents() {
 
     const key = inp.dataset.key;
     row[key] = inp.value;
+    let draftMap = pendingRowDraftEdits.get(rowId);
+    if (!draftMap) {
+      draftMap = {};
+      pendingRowDraftEdits.set(rowId, draftMap);
+    }
+    draftMap[key] = inp.value;
 
     if (key === 'quantitaIngresso' || key === 'caliMorie') {
       const qInRes = parseKgToGrams(row.quantitaIngresso, { allowEmpty: false, allowZero: false });
@@ -3141,13 +3172,14 @@ function bindGlobalEvents() {
         const operatore = getCurrentOperatore() || 'Operatore';
         const sendUpdate = async (extra = {}) => {
           const forcedPwd = unlockedPrintedRows.get(rowId);
+          const currentVer = row.rowVersion || 1;
           const res = await fetch(`/api/rows/${type}/${rowId}`, {
             method: 'PUT',
-            headers: apiHeaders(),
+            headers: apiRowHeaders(row),
             body: JSON.stringify({
               ...row,
               operatore,
-              expectedVersion: row.rowVersion,
+              expectedVersion: currentVer,
               ...(forcedPwd ? { _passwordForzatura: forcedPwd } : {}),
               ...extra,
             }),
@@ -3161,10 +3193,27 @@ function bindGlobalEvents() {
             });
             return;
           }
-          if (res.status === 409 && out.code === 'CONFLITTO_VERSIONE') {
-            setSaveStatus('⚠ Conflitto concorrenza: ricaricamento...', '#fca5a5');
-            showToast(`⚠️ ${out.error}`);
+          if (isVersionConflictResponse(res, out)) {
+            const savedDraft = { ...(pendingRowDraftEdits.get(rowId) || { [key]: inp.value }) };
+            setSaveStatus('⚠ Conflitto versione: stato aggiornato, testo conservato', '#fca5a5');
+            showToast(
+              `⚠️ ${out.error || 'Conflitto di versione'}: stato ricaricato dal server. Il testo che stavi digitando è stato conservato nella cella per verifica.`
+            );
             await reloadFullState();
+            let lastRestoredInput = null;
+            for (const [dKey, dVal] of Object.entries(savedDraft)) {
+              const restoredInp = Array.from(
+                document.querySelectorAll('.cell-input')
+              ).find((el) => el.dataset.rowId === rowId && el.dataset.key === dKey);
+              if (restoredInp && !restoredInp.readOnly && !restoredInp.disabled) {
+                restoredInp.value = dVal;
+                restoredInp.classList.add('input-invalid');
+                restoredInp.title =
+                  'Testo digitato conservato dopo conflitto di versione: verifica i valori aggiornati e modifica per risalvare.';
+                lastRestoredInput = restoredInp;
+              }
+            }
+            if (lastRestoredInput) lastRestoredInput.focus();
             return;
           }
           if (res.status === 409 && out.code === 'GIACENZA_SUPERATA') {
@@ -3179,6 +3228,7 @@ function bindGlobalEvents() {
             showToast(`⚠️ ${out.error || Object.values(out.errors || {})[0] || 'Modifica non valida'}`);
             return;
           }
+          pendingRowDraftEdits.delete(rowId);
           Object.assign(row, out.row);
           if (out.quadratura) appState.quadratura = out.quadratura;
           setSaveStatus('✓ Salvato e tracciato', '#86efac');
@@ -3250,10 +3300,20 @@ function bindGlobalEvents() {
       if (motivo === null) return;
       const res = await fetch(`/api/print/reprint/${type}`, {
         method: 'POST',
-        headers: apiHeaders(),
-        body: JSON.stringify({ operatore, rowIds: [row.id], motivo: motivo.trim() || 'Ristampa riga' }),
+        headers: apiRowHeaders(row),
+        body: JSON.stringify({
+          operatore,
+          rowIds: [row.id],
+          expectedVersion: row.rowVersion || 1,
+          motivo: motivo.trim() || 'Ristampa riga',
+        }),
       });
       const out = await res.json();
+      if (isVersionConflictResponse(res, out)) {
+        showToast(`⚠️ ${out.error || 'La riga è stata aggiornata: stato ricaricato. Riprova la ristampa.'}`);
+        await reloadFullState();
+        return;
+      }
       if (res.ok && out.ok) {
         window.open(out.pdfUrl, '_blank');
         showToast(`✓ Ristampa riga ${row.partita} registrata nell'audit e avviata!`);
@@ -3293,16 +3353,25 @@ function bindGlobalEvents() {
       if (chosenQty === null || !chosenQty.trim()) return;
 
       const doTransfer = async (extra = {}) => {
+        const freshRow = (appState?.cdmRows || []).find((r) => r.id === id) || row;
         const res = await fetch(`/api/transfer-to-csm/${id}`, {
           method: 'POST',
-          headers: apiHeaders(),
+          headers: apiRowHeaders(freshRow),
           body: JSON.stringify({
             operatore,
             quantitaIngresso: chosenQty.trim(),
+            expectedVersion: freshRow.rowVersion || 1,
             ...extra,
           }),
         });
         const out = await res.json();
+        if (isVersionConflictResponse(res, out)) {
+          showToast(
+            `⚠️ ${out.error || 'Conflitto di versione sulla partita CDM'} — Stato ricaricato (quantità inserita: ${chosenQty.trim()} Kg). Riprova il trasferimento.`
+          );
+          await reloadFullState();
+          return;
+        }
         if (res.status === 409 && out.code === 'GIACENZA_SUPERATA') {
           openForzaGiacenzaModal(out.error, async ({ operatore: opF, motivo }) => {
             await doTransfer({ operatore: opF, _forzaGiacenza: true, _motivoForzatura: motivo });
@@ -3346,19 +3415,27 @@ function bindGlobalEvents() {
     const { type, row } = pendingStorno;
     const res = await fetch(`/api/rows/${type}/${row.id}/annulla`, {
       method: 'POST',
-      headers: apiHeaders(),
+      headers: apiRowHeaders(row),
       body: JSON.stringify({
         operatore,
         motivo,
         creaRettifica,
-        expectedVersion: row.rowVersion,
+        expectedVersion: row.rowVersion || 1,
       }),
     });
     const out = await res.json();
-    if (res.status === 409 && out.code === 'CONFLITTO_VERSIONE') {
-      closeStornoModal();
-      showToast(`⚠️ ${out.error}`);
+    if (isVersionConflictResponse(res, out)) {
       await reloadFullState();
+      const refreshedRow = getRowsFor(type).find((r) => r.id === row.id);
+      if (!refreshedRow || refreshedRow.stato === 'ANNULLATA') {
+        closeStornoModal();
+        showToast(`⚠️ ${out.error || 'La riga è già stata annullata o rimossa da un altro operatore.'}`);
+        return;
+      }
+      pendingStorno.row = refreshedRow;
+      errEl.textContent = `${out.error || 'La riga è stata aggiornata da un altro operatore.'} Lo stato è stato ricaricato senza cancellare il motivo digitato: verifica e premi di nuovo Conferma.`;
+      errEl.classList.remove('hidden');
+      showToast('⚠️ Riga aggiornata dal server: motivo di storno conservato, premi di nuovo Conferma.');
       return;
     }
     if (!res.ok || !out.ok) {
@@ -3470,17 +3547,28 @@ function bindGlobalEvents() {
     };
 
     const submitSale = async (extra = {}) => {
-      const pwd = extra._passwordForzatura || unlockedPrintedRows.get(row.id) || '';
-      const res = await fetch(`/api/rows/cdm/${encodeURIComponent(row.id)}/vendite`, {
+      const freshRow = (appState?.cdmRows || []).find((r) => r.id === activeVenditeCdmRowId) || row;
+      const pwd = extra._passwordForzatura || unlockedPrintedRows.get(freshRow.id) || '';
+      const res = await fetch(`/api/rows/cdm/${encodeURIComponent(freshRow.id)}/vendite`, {
         method: 'POST',
-        headers: apiHeaders(),
+        headers: apiRowHeaders(freshRow),
         body: JSON.stringify({
           ...baseSalePayload,
+          expectedVersion: freshRow.rowVersion || 1,
           ...(pwd ? { _passwordForzatura: pwd } : {}),
           ...extra,
         }),
       });
       const out = await res.json();
+
+      if (isVersionConflictResponse(res, out)) {
+        await reloadFullState();
+        renderVenditeCdmModalContent({ preserveForm: true });
+        errEl.textContent = `${out.error || 'La partita è stata aggiornata da un altro operatore.'} La giacenza è stata ricaricata senza perdere i dati digitati nel modulo: verifica e premi di nuovo Registra.`;
+        errEl.classList.remove('hidden');
+        showToast('⚠️ Partita aggiornata dal server: dati vendita conservati nel modulo.');
+        return;
+      }
 
       if (res.status === 409 && out.code === 'RIGA_STAMPATA_UFFICIALE') {
         openForzaturaClamModal('cdm', row, async (verifiedPwd) => {

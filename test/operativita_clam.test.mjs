@@ -69,7 +69,11 @@ test('Operatività CLAM: eliminazione e sostituzione righe in CDM e CSM + coeren
       const delCdmRes = await fetch(`http://127.0.0.1:${port}/api/rows/cdm/${c1.row.id}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operatore: 'Operatore CDM', perSostituzione: true }),
+        body: JSON.stringify({
+          operatore: 'Operatore CDM',
+          perSostituzione: true,
+          expectedVersion: c1.row.rowVersion,
+        }),
       });
       assert.equal(delCdmRes.status, 200);
       const delCdmOut = await delCdmRes.json();
@@ -120,7 +124,7 @@ test('Operatività CLAM: eliminazione e sostituzione righe in CDM e CSM + coeren
       const delCsmRes = await fetch(`http://127.0.0.1:${port}/api/rows/csm/${s1.row.id}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operatore: 'Operatore CSM' }),
+        body: JSON.stringify({ operatore: 'Operatore CSM', expectedVersion: s1.row.rowVersion }),
       });
       assert.equal(delCsmRes.status, 200);
       const delCsmOut = await delCsmRes.json();
@@ -222,7 +226,7 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
       });
       assert.equal(okVerify.status, 200);
 
-      // Senza password o con password errata: PUT e DELETE bloccati con 409 RIGA_STAMPATA_UFFICIALE sia su CDM che su CSM
+      // Dopo print/confirm, rowVersion delle righe stampate è incrementata a 2
       for (const [reg, rowId] of [
         ['cdm', cdmRow.id],
         ['csm', csmRow.id],
@@ -230,7 +234,7 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
         const putBlocked = await fetch(`http://127.0.0.1:${port}/api/rows/${reg}/${rowId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operatore: 'Mario', note: 'Tentativo senza password' }),
+          body: JSON.stringify({ operatore: 'Mario', note: 'Tentativo senza password', expectedVersion: 2 }),
         });
         assert.equal(putBlocked.status, 409);
         assert.equal((await putBlocked.json()).code, 'RIGA_STAMPATA_UFFICIALE');
@@ -238,14 +242,19 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
         const putWrongPwd = await fetch(`http://127.0.0.1:${port}/api/rows/${reg}/${rowId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operatore: 'Mario', note: 'Pwd sbagliata', _passwordForzatura: '1234' }),
+          body: JSON.stringify({
+            operatore: 'Mario',
+            note: 'Pwd sbagliata',
+            _passwordForzatura: '1234',
+            expectedVersion: 2,
+          }),
         });
         assert.equal(putWrongPwd.status, 409);
 
         const delBlocked = await fetch(`http://127.0.0.1:${port}/api/rows/${reg}/${rowId}`, {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operatore: 'Mario' }),
+          body: JSON.stringify({ operatore: 'Mario', expectedVersion: 2 }),
         });
         assert.equal(delBlocked.status, 409);
         assert.equal((await delBlocked.json()).code, 'RIGA_STAMPATA_UFFICIALE');
@@ -259,6 +268,7 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
           operatore: 'Mario',
           note: 'Correzione autorizzata con Forzatura',
           _passwordForzatura: 'CLAM',
+          expectedVersion: 2,
         }),
       });
       assert.equal(putCdmForced.status, 200);
@@ -273,16 +283,17 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
           operatore: 'Mario',
           destinatario: 'Filiale Vicenza',
           _passwordForzatura: 'CLAM',
+          expectedVersion: 2,
         }),
       });
       assert.equal(putCsmForced.status, 200);
       assert.equal((await putCsmForced.json()).row.destinatario, 'Filiale Vicenza');
 
-      // Eliminazione forzata con password "CLAM" su CSM
+      // Eliminazione forzata con password "CLAM" su CSM (dopo PUT forzata rowVersion = 3)
       const delCsmForced = await fetch(`http://127.0.0.1:${port}/api/rows/csm/${csmRow.id}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operatore: 'Mario', _passwordForzatura: 'CLAM' }),
+        body: JSON.stringify({ operatore: 'Mario', _passwordForzatura: 'CLAM', expectedVersion: 3 }),
       });
       assert.equal(delCsmForced.status, 200);
 
@@ -478,6 +489,7 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           operatore: 'Operatore CDM',
+          expectedVersion: createdOut.row.rowVersion,
           tipoDoc: 'FATTURA',
           numDoc: '310',
           data: '2026-11-30',
@@ -500,6 +512,7 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           operatore: 'Operatore CDM',
+          expectedVersion: sale2Out.row.rowVersion,
           tipoDoc: 'DDT',
           numDoc: '1825',
           data: '2026-11-30',
@@ -516,6 +529,7 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           operatore: 'Operatore CSM',
+          expectedVersion: sale2Out.row.rowVersion,
           quantitaIngresso: '250',
           ddtUscita: 'FT 415',
           destinatario: 'Filiale di Bologna - Via P. Canali, 1',
@@ -553,17 +567,20 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
       assert.equal(histRes.history.csmShipments.length, 1);
 
       // 5) Se la riga CDM viene stampata su Registro Ufficiale, nuovi scarichi sono bloccati salvo Forzatura "CLAM"
-      await fetch(`http://127.0.0.1:${port}/api/print/confirm/cdm`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operatore: 'Operatore CDM', rowIds: [cdmId] }),
-      });
+      const confOut = await (
+        await fetch(`http://127.0.0.1:${port}/api/print/confirm/cdm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operatore: 'Operatore CDM', rowIds: [cdmId] }),
+        })
+      ).json();
+      const printedCdmVer = confOut.rows.find((r) => r.id === cdmId).rowVersion;
       const delSaleBlocked = await fetch(
         `http://127.0.0.1:${port}/api/rows/cdm/${cdmId}/vendite/${sale2Out.sale.id}`,
         {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operatore: 'Operatore CDM' }),
+          body: JSON.stringify({ operatore: 'Operatore CDM', expectedVersion: printedCdmVer }),
         }
       );
       assert.equal(delSaleBlocked.status, 409);
@@ -574,7 +591,11 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
         {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operatore: 'Operatore CDM', _passwordForzatura: 'CLAM' }),
+          body: JSON.stringify({
+            operatore: 'Operatore CDM',
+            _passwordForzatura: 'CLAM',
+            expectedVersion: printedCdmVer,
+          }),
         }
       );
       assert.equal(delSaleForced.status, 200);

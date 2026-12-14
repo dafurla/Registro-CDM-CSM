@@ -80,6 +80,7 @@ test('1.3 Divieto cancellazione fisica, storno con rettifica, blocco righe stamp
           operatore: 'Mario Rossi',
           motivo: 'Errore digitazione DdR ingresso',
           creaRettifica: true,
+          expectedVersion: created.rowVersion,
           datiRettifica: { ddrIngressoSigla: 'VE', ddrIngressoNum: '1084' },
         }),
       });
@@ -132,7 +133,7 @@ test('1.3 Divieto cancellazione fisica, storno con rettifica, blocco righe stamp
       const editPrinted = await fetch(`http://127.0.0.1:${p2}/api/rows/cdm/${activeRow.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ note: 'Modifica non permessa' }),
+        body: JSON.stringify({ note: 'Modifica non permessa', expectedVersion: activeRow.rowVersion || 1 }),
       });
       assert.equal(editPrinted.status, 409);
     } finally {
