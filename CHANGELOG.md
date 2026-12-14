@@ -8,6 +8,7 @@ Tutte le evoluzioni del software sono state sviluppate mantenendo **zero dipende
 
 ### Aggiunto e Corretto
 - **Pacchettizzazione sicura di rilascio (`F0`, `scripts/build-release.mjs`):** script nativo zero-dipendenze (`npm run build:release`) che genera lo ZIP di distribuzione escludendo `.git/`, `node_modules/`, file `.tmp`/`*.corrotto*` e qualsiasi dato operativo reale in `data/*` (inclusi solo `data/.gitkeep` e `data/config.example.json`).
+- **Blocco doppia istanza sulla stessa cartella dati (`A1`, `src/server.mjs`, `AVVIA_REGISTRO_CLAM.bat`):** acquisizione atomica esclusiva di `data/.instance.lock` (`wx`) con PID, hostname, porta e timestamp; pulizia automatica dei lock stantii, rifiuto esplicito di una seconda istanza attiva (mantenendo il fallback di porta solo per processi estranei), rimozione del lock alla chiusura e apertura automatica del browser sull'istanza già attiva da `AVVIA_REGISTRO_CLAM.bat`.
 
 ---
 

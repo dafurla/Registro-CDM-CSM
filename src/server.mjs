@@ -1,6 +1,7 @@
 import http from 'http';
 import https from 'https';
 import net from 'net';
+import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -78,7 +79,9 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
-const DEFAULT_DATA_DIR = path.resolve(__dirname, '..', 'data');
+const DEFAULT_DATA_DIR = process.env.CLAM_DATA_DIR
+  ? path.resolve(process.env.CLAM_DATA_DIR)
+  : path.resolve(__dirname, '..', 'data');
 const PKG_VERSION = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
@@ -3672,6 +3675,120 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
   };
 }
 
+function isPidAlive(pid) {
+  const numPid = Number(pid);
+  if (!Number.isInteger(numPid) || numPid <= 0) return false;
+  try {
+    process.kill(numPid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/**
+ * Acquisisce un lock esclusivo atomico su `data/.instance.lock` (A1) per impedire che due istanze
+ * lavorino contemporaneamente sulla stessa cartella dati sovrascrivendo lo stato su disco.
+ */
+async function acquireInstanceLock(dataDir, { errFile, portFile, fallbackPort = DEFAULT_PORT } = {}) {
+  const lockFile = path.join(dataDir, '.instance.lock');
+  const instanceId = crypto.randomUUID();
+  const startedAt = new Date().toISOString();
+
+  const tryCreate = async () => {
+    const fh = await fs.promises.open(lockFile, 'wx');
+    try {
+      const initialPayload = {
+        instanceId,
+        pid: process.pid,
+        hostname: os.hostname(),
+        host: '127.0.0.1',
+        port: fallbackPort,
+        protocol: 'http',
+        timestamp: startedAt,
+      };
+      await fh.writeFile(JSON.stringify(initialPayload, null, 2) + '\n', 'utf8');
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+  };
+
+  try {
+    await tryCreate();
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+
+    let existing = null;
+    try {
+      existing = JSON.parse(await fs.promises.readFile(lockFile, 'utf8'));
+    } catch {
+      existing = null;
+    }
+
+    if (existing && isPidAlive(existing.pid)) {
+      let existingPort = Number(existing.port) || 0;
+      if (!existingPort && portFile && fs.existsSync(portFile)) {
+        existingPort = Number(fs.readFileSync(portFile, 'utf8').trim()) || 0;
+      }
+      if (!existingPort) existingPort = fallbackPort;
+      const existingProto = existing.protocol === 'https' ? 'https' : 'http';
+      const existingUrl = `${existingProto}://127.0.0.1:${existingPort}`;
+      const msg = `Il programma è già in esecuzione (PID ${existing.pid}), apri ${existingUrl}`;
+      if (errFile) {
+        try {
+          fs.writeFileSync(errFile, msg, 'utf8');
+        } catch {}
+      }
+      const lockErr = new Error(msg);
+      lockErr.code = 'EINSTANCE_LOCKED';
+      lockErr.existingPort = existingPort;
+      lockErr.existingUrl = existingUrl;
+      throw lockErr;
+    }
+
+    // Lock stantio (PID non più attivo o file corrotto): rimuovi e riprova in modo atomico
+    try {
+      await fs.promises.unlink(lockFile);
+    } catch {}
+    await tryCreate();
+  }
+
+  let released = false;
+  const releaseSync = () => {
+    if (released) return;
+    released = true;
+    process.removeListener('exit', releaseSync);
+    try {
+      if (fs.existsSync(lockFile)) {
+        const current = JSON.parse(fs.readFileSync(lockFile, 'utf8'));
+        if (current?.instanceId === instanceId) {
+          fs.unlinkSync(lockFile);
+        }
+      }
+    } catch {}
+  };
+
+  const updateLockSync = ({ host, port, protocol }) => {
+    if (released) return;
+    try {
+      const updated = {
+        instanceId,
+        pid: process.pid,
+        hostname: os.hostname(),
+        host,
+        port,
+        protocol,
+        timestamp: startedAt,
+      };
+      fs.writeFileSync(lockFile, JSON.stringify(updated, null, 2) + '\n', 'utf8');
+    } catch {}
+  };
+
+  process.on('exit', releaseSync);
+  return { lockFile, instanceId, releaseSync, updateLockSync };
+}
+
 export async function startServer({
   startPort = null,
   maxPort = null,
@@ -3682,127 +3799,156 @@ export async function startServer({
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
-  const diskConfig = loadConfigSync(dataDir);
-  // Vincolo inderogabile: di default il server si lega SEMPRE e SOLO a 127.0.0.1 salvo opzione esplicita in config.json (3.5)
-  const host =
-    bindHost ||
-    (diskConfig.rete?.abilitaLan ? diskConfig.rete.lanBindHost || '0.0.0.0' : '127.0.0.1');
-
-  const resolvedStartPort =
-    startPort !== null && startPort !== undefined
-      ? Number(startPort)
-      : process.env.PORT
-        ? Number(process.env.PORT)
-        : Number(diskConfig.rete?.portaPreferita) || DEFAULT_PORT;
-  const resolvedMaxPort =
-    maxPort !== null && maxPort !== undefined
-      ? Number(maxPort)
-      : process.env.MAX_PORT
-        ? Number(process.env.MAX_PORT)
-        : resolvedStartPort + 10;
-
   const portFile = path.join(dataDir, '.port');
   const errFile = path.join(dataDir, '.port.err');
 
-  // Se esiste un archivio JSON valido di versione precedente, esegue prima il backup e la migrazione
-  const dbFile = path.join(dataDir, 'archivio_clam.json');
-  if (fs.existsSync(dbFile)) {
-    try {
-      JSON.parse(fs.readFileSync(dbFile, 'utf8'));
-      await migrateArchiveOnDisk(dataDir);
-    } catch {
-      // Se il JSON è corrotto, ci pensa loadStoreWithMeta a conservarlo e ripristinare l'ultimo backup
-    }
-  }
+  const prelimPort =
+    startPort !== null && startPort !== undefined
+      ? Number(startPort)
+      : Number(process.env.PORT) || DEFAULT_PORT;
 
-  const useHttps = Boolean(
-    diskConfig.rete?.https?.abilitato &&
-      diskConfig.rete.https.certPath &&
-      diskConfig.rete.https.keyPath &&
-      fs.existsSync(diskConfig.rete.https.certPath) &&
-      fs.existsSync(diskConfig.rete.https.keyPath)
-  );
-
-  const app = createAppServer({ dataDir, isHttps: useHttps });
-  const server = useHttps
-    ? applyServerTimeouts(
-        https.createServer(
-          {
-            cert: fs.readFileSync(diskConfig.rete.https.certPath),
-            key: fs.readFileSync(diskConfig.rete.https.keyPath),
-          },
-          app.requestHandler
-        )
-      )
-    : app.server;
-  const proto = useHttps ? 'https' : 'http';
-
-  const tryListen = (port) =>
-    new Promise((resolve, reject) => {
-      const onError = (err) => {
-        server.removeListener('listening', onListening);
-        if ((err.code === 'EADDRINUSE' || err.code === 'EACCES') && port < resolvedMaxPort) {
-          if (!quiet) {
-            console.warn(`  [AVVISO] Porta ${port} occupata su ${host}, tentativo su porta ${port + 1}...`);
-          }
-          resolve(tryListen(port + 1));
-          return;
-        }
-        const msg =
-          err.code === 'EADDRINUSE' || err.code === 'EACCES'
-            ? `Tutte le porte da ${resolvedStartPort} a ${resolvedMaxPort} risultano occupate su ${host}. Chiudi eventuali altre istanze aperte del programma.`
-            : `Impossibile avviare il server: ${err.message}`;
-        try {
-          fs.writeFileSync(errFile, msg, 'utf8');
-        } catch {}
-        reject(new Error(msg));
-      };
-
-      const onListening = () => {
-        server.removeListener('error', onError);
-        const addr = server.address();
-        const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-        app.setActivePort(actualPort, host);
-        try {
-          if (fs.existsSync(errFile)) fs.unlinkSync(errFile);
-          fs.writeFileSync(portFile, String(actualPort), 'utf8');
-        } catch (writeErr) {
-          console.error('Impossibile scrivere file .port:', writeErr.message);
-        }
-        if (!quiet) {
-          console.log(`\n=============================================================`);
-          console.log(`  C.L.A.M. Soc. Coop. - Gestione Registri CDM & CSM`);
-          console.log(`  Server attivo su: ${proto}://${host}:${actualPort}`);
-          if (diskConfig.rete?.abilitaLan) {
-            console.log(`  [RETE LAN ATTIVA] Autenticazione utenti obbligatoria`);
-          }
-          if (actualPort !== resolvedStartPort) {
-            console.log(`  (Nota: porta predefinita ${resolvedStartPort} occupata, usata porta ${actualPort})`);
-          }
-          console.log(`=============================================================\n`);
-        }
-        resolve({ server, port: actualPort, host, protocol: proto, portFile });
-      };
-
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(port, host);
-    });
-
-  server.on('close', () => {
-    try {
-      if (fs.existsSync(portFile)) fs.unlinkSync(portFile);
-    } catch {}
+  const instanceLock = await acquireInstanceLock(dataDir, {
+    errFile,
+    portFile,
+    fallbackPort: prelimPort,
   });
 
-  return tryListen(resolvedStartPort);
+  try {
+    const diskConfig = loadConfigSync(dataDir);
+    // Vincolo inderogabile: di default il server si lega SEMPRE e SOLO a 127.0.0.1 salvo opzione esplicita in config.json (3.5)
+    const host =
+      bindHost ||
+      (diskConfig.rete?.abilitaLan ? diskConfig.rete.lanBindHost || '0.0.0.0' : '127.0.0.1');
+
+    const resolvedStartPort =
+      startPort !== null && startPort !== undefined
+        ? Number(startPort)
+        : process.env.PORT
+          ? Number(process.env.PORT)
+          : Number(diskConfig.rete?.portaPreferita) || DEFAULT_PORT;
+    const resolvedMaxPort =
+      maxPort !== null && maxPort !== undefined
+        ? Number(maxPort)
+        : process.env.MAX_PORT
+          ? Number(process.env.MAX_PORT)
+          : resolvedStartPort + 10;
+
+    // Se esiste un archivio JSON valido di versione precedente, esegue prima il backup e la migrazione
+    const dbFile = path.join(dataDir, 'archivio_clam.json');
+    if (fs.existsSync(dbFile)) {
+      try {
+        JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+        await migrateArchiveOnDisk(dataDir);
+      } catch {
+        // Se il JSON è corrotto, ci pensa loadStoreWithMeta a conservarlo e ripristinare l'ultimo backup
+      }
+    }
+
+    const useHttps = Boolean(
+      diskConfig.rete?.https?.abilitato &&
+        diskConfig.rete.https.certPath &&
+        diskConfig.rete.https.keyPath &&
+        fs.existsSync(diskConfig.rete.https.certPath) &&
+        fs.existsSync(diskConfig.rete.https.keyPath)
+    );
+
+    const app = createAppServer({ dataDir, isHttps: useHttps });
+    const server = useHttps
+      ? applyServerTimeouts(
+          https.createServer(
+            {
+              cert: fs.readFileSync(diskConfig.rete.https.certPath),
+              key: fs.readFileSync(diskConfig.rete.https.keyPath),
+            },
+            app.requestHandler
+          )
+        )
+      : app.server;
+    const proto = useHttps ? 'https' : 'http';
+
+    const tryListen = (port) =>
+      new Promise((resolve, reject) => {
+        const onError = (err) => {
+          server.removeListener('listening', onListening);
+          if ((err.code === 'EADDRINUSE' || err.code === 'EACCES') && port < resolvedMaxPort) {
+            if (!quiet) {
+              console.warn(`  [AVVISO] Porta ${port} occupata su ${host}, tentativo su porta ${port + 1}...`);
+            }
+            resolve(tryListen(port + 1));
+            return;
+          }
+          const msg =
+            err.code === 'EADDRINUSE' || err.code === 'EACCES'
+              ? `Tutte le porte da ${resolvedStartPort} a ${resolvedMaxPort} risultano occupate su ${host}. Chiudi eventuali altre istanze aperte del programma.`
+              : `Impossibile avviare il server: ${err.message}`;
+          try {
+            fs.writeFileSync(errFile, msg, 'utf8');
+          } catch {}
+          instanceLock.releaseSync();
+          reject(new Error(msg));
+        };
+
+        const onListening = () => {
+          server.removeListener('error', onError);
+          const addr = server.address();
+          const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+          app.setActivePort(actualPort, host);
+          instanceLock.updateLockSync({ host, port: actualPort, protocol: proto });
+          try {
+            if (fs.existsSync(errFile)) fs.unlinkSync(errFile);
+            fs.writeFileSync(portFile, String(actualPort), 'utf8');
+          } catch (writeErr) {
+            console.error('Impossibile scrivere file .port:', writeErr.message);
+          }
+          if (!quiet) {
+            console.log(`\n=============================================================`);
+            console.log(`  C.L.A.M. Soc. Coop. - Gestione Registri CDM & CSM`);
+            console.log(`  Server attivo su: ${proto}://${host}:${actualPort}`);
+            if (diskConfig.rete?.abilitaLan) {
+              console.log(`  [RETE LAN ATTIVA] Autenticazione utenti obbligatoria`);
+            }
+            if (actualPort !== resolvedStartPort) {
+              console.log(`  (Nota: porta predefinita ${resolvedStartPort} occupata, usata porta ${actualPort})`);
+            }
+            console.log(`=============================================================\n`);
+          }
+          resolve({
+            server,
+            port: actualPort,
+            host,
+            protocol: proto,
+            portFile,
+            lockFile: instanceLock.lockFile,
+          });
+        };
+
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, host);
+      });
+
+    server.on('close', () => {
+      instanceLock.releaseSync();
+      try {
+        if (fs.existsSync(portFile)) fs.unlinkSync(portFile);
+      } catch {}
+    });
+
+    return await tryListen(resolvedStartPort);
+  } catch (err) {
+    instanceLock.releaseSync();
+    throw err;
+  }
 }
 
 const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMainModule) {
   startServer()
     .then(({ server }) => {
+      let shuttingDown = false;
       const shutdown = () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         server.close(() => process.exit(0));
       };
       process.on('SIGINT', shutdown);
@@ -3810,6 +3956,6 @@ if (isMainModule) {
     })
     .catch((err) => {
       console.error(`\n[ERRORE CRITICO] ${err.message}\n`);
-      process.exit(1);
+      process.exit(err?.code === 'EINSTANCE_LOCKED' ? 2 : 1);
     });
 }
