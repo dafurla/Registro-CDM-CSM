@@ -536,6 +536,19 @@ export function inspectRegisterPdfWarnings({ type = 'cdm', rows = [], options = 
   const warnings = [];
   rows.forEach((rowData, idx) => {
     if (!rowData) return;
+    if (rowData.fuoriSequenza === true) {
+      warnings.push({
+        tipo: 'FUORI_SEQUENZA',
+        rowId: rowData.id,
+        riga: idx + 1,
+        partita: rowData.partita || '',
+        colonna: 'Sequenza Lotto',
+        key: 'partita',
+        originale: rowData.partita || '',
+        stampato: 'Accodata dopo righe già stampate (fuori sequenza logica)',
+        messaggio: `Partita ${rowData.partita || ''}: riga inserita fuori sequenza dopo righe già stampate per preservare gli slot fisici del prestampato.`,
+      });
+    }
     const isCancelled = rowData.stato === 'ANNULLATA';
     for (const col of geom.columns) {
       let val = rowData[col.key];
@@ -600,47 +613,193 @@ function computeAlignedX(text, fontSize, bold, col) {
  * @param {number} [params.options.offsetMmY=0] - Fine printer calibration Y offset in mm
  * @param {string} [params.options.textColor='navy'] - 'black' or 'navy' (pen-like dark blue/black)
  */
+export function computeAuthoritativeSlotLayout(
+  rows = [],
+  { startPageNumber = 1, rowsPerPage = 31 } = {}
+) {
+  const byRowId = new Map();
+  const occupiedBySlot = new Map(); // slotNumber (1-based nel volume) -> rowId
+  const conflicts = [];
+  let maxPrintedSlot = 0;
+
+  // 1) Primo passaggio: fissa gli slot autoritativi e immutabili delle righe già stampate
+  rows.forEach((row, idx) => {
+    if (!row || !row.stampata) return;
+    let paginaRegistro;
+    let rigaFoglio;
+    if (
+      Number.isInteger(row.stampataPagina) &&
+      row.stampataPagina >= startPageNumber &&
+      Number.isInteger(row.stampataRigaFoglio) &&
+      row.stampataRigaFoglio >= 1 &&
+      row.stampataRigaFoglio <= rowsPerPage
+    ) {
+      paginaRegistro = row.stampataPagina;
+      rigaFoglio = row.stampataRigaFoglio;
+    } else {
+      // Fallback per righe legacy prive di coordinate salvate
+      let fallbackSlot = idx + 1;
+      while (occupiedBySlot.has(fallbackSlot)) fallbackSlot += 1;
+      const fbSheet = Math.floor((fallbackSlot - 1) / rowsPerPage);
+      paginaRegistro = startPageNumber + fbSheet;
+      rigaFoglio = ((fallbackSlot - 1) % rowsPerPage) + 1;
+    }
+
+    const sheetIndex = paginaRegistro - startPageNumber;
+    const slotIndex0 = rigaFoglio - 1;
+    const slotNumber = sheetIndex * rowsPerPage + rigaFoglio;
+
+    if (occupiedBySlot.has(slotNumber)) {
+      conflicts.push({
+        slotNumber,
+        paginaRegistro,
+        rigaFoglio,
+        existingRowId: occupiedBySlot.get(slotNumber),
+        conflictingRowId: row.id,
+      });
+    } else {
+      occupiedBySlot.set(slotNumber, row.id);
+    }
+
+    if (slotNumber > maxPrintedSlot) {
+      maxPrintedSlot = slotNumber;
+    }
+
+    byRowId.set(row.id, {
+      id: row.id,
+      row,
+      slotNumber,
+      sheetIndex,
+      paginaRegistro,
+      slotIndex0,
+      rigaFoglio,
+      alreadyPrinted: true,
+    });
+  });
+
+  // 2) Secondo passaggio: le righe non stampate (attive o annullate) ricevono esclusivamente slot
+  //    DOPO lo slot massimo già stampato nel volume, senza mai sovrascrivere slot occupati.
+  let cursor = maxPrintedSlot;
+  for (const row of rows) {
+    if (!row || row.stampata) continue;
+    cursor += 1;
+    while (occupiedBySlot.has(cursor)) {
+      cursor += 1;
+    }
+    occupiedBySlot.set(cursor, row.id);
+    const sheetIndex = Math.floor((cursor - 1) / rowsPerPage);
+    const slotIndex0 = (cursor - 1) % rowsPerPage;
+    const paginaRegistro = startPageNumber + sheetIndex;
+    const rigaFoglio = slotIndex0 + 1;
+
+    byRowId.set(row.id, {
+      id: row.id,
+      row,
+      slotNumber: cursor,
+      sheetIndex,
+      paginaRegistro,
+      slotIndex0,
+      rigaFoglio,
+      alreadyPrinted: false,
+    });
+  }
+
+  const maxAssignedSlot = Math.max(maxPrintedSlot, cursor);
+  return {
+    byRowId,
+    occupiedBySlot,
+    conflicts,
+    maxPrintedSlot,
+    maxAssignedSlot,
+    nextAvailableSlot: maxAssignedSlot + 1,
+  };
+}
+
+export function verifySlotInvariant(
+  rows = [],
+  { startPageNumber = 1, rowsPerPage = 31, volumeId = '' } = {}
+) {
+  const layout = computeAuthoritativeSlotLayout(rows, { startPageNumber, rowsPerPage });
+  const pairSeen = new Map();
+  const duplicatePairs = [...layout.conflicts];
+  for (const entry of layout.byRowId.values()) {
+    const key = `${volumeId}:${entry.paginaRegistro}:${entry.rigaFoglio}`;
+    if (pairSeen.has(key)) {
+      duplicatePairs.push({
+        slotNumber: entry.slotNumber,
+        paginaRegistro: entry.paginaRegistro,
+        rigaFoglio: entry.rigaFoglio,
+        existingRowId: pairSeen.get(key),
+        conflictingRowId: entry.id,
+      });
+    } else {
+      pairSeen.set(key, entry.id);
+    }
+  }
+  return {
+    ok: duplicatePairs.length === 0,
+    conflicts: duplicatePairs,
+    layout,
+  };
+}
+
 export function computeIncrementalPrintPlan(
   rows = [],
   { startPageNumber = 1, rowsPerPage = 31, reprintRowIds = null } = {}
 ) {
   const reprintSet = Array.isArray(reprintRowIds) && reprintRowIds.length > 0 ? new Set(reprintRowIds) : null;
-  const totalSheets = Math.ceil(rows.length / rowsPerPage);
-  const sheets = [];
+  const inv = verifySlotInvariant(rows, { startPageNumber, rowsPerPage });
+  if (!inv.ok) {
+    const c = inv.conflicts[0];
+    throw new Error(
+      `Invariante slot di stampa violato: Pag. ${c.paginaRegistro}, Riga ${c.rigaFoglio} assegnata a più righe (${c.existingRowId}, ${c.conflictingRowId}).`
+    );
+  }
+  const { byRowId } = inv.layout;
+  const printedSheets = new Set();
+  for (const entry of byRowId.values()) {
+    if (entry.alreadyPrinted) printedSheets.add(entry.sheetIndex);
+  }
+
+  const sheetsMap = new Map(); // sheetIndex -> array of matchingSlots
   const targetRowIds = [];
 
-  for (let p = 0; p < totalSheets; p++) {
-    const pageRows = rows.slice(p * rowsPerPage, (p + 1) * rowsPerPage);
-    const matchingSlots = [];
-    for (let r = 0; r < pageRows.length; r++) {
-      const row = pageRows[r];
-      if (!row) continue;
-      const include = reprintSet ? reprintSet.has(row.id) : !row.stampata;
-      if (include) {
-        targetRowIds.push(row.id);
-        matchingSlots.push({
-          id: row.id,
-          partita: row.partita || '',
-          specie: row.specie || '',
-          data: row.data || '',
-          stato: row.stato || 'ATTIVA',
-          alreadyPrinted: Boolean(row.stampata),
-          slotIndex0: r,
-          rigaFoglio: r + 1,
-          numeroGlobale: p * rowsPerPage + r + 1,
-          paginaRegistro: startPageNumber + p,
-        });
-      }
+  for (const row of rows) {
+    if (!row) continue;
+    const entry = byRowId.get(row.id);
+    if (!entry) continue;
+    const include = reprintSet ? reprintSet.has(row.id) : !row.stampata;
+    if (!include) continue;
+
+    targetRowIds.push(row.id);
+    if (!sheetsMap.has(entry.sheetIndex)) {
+      sheetsMap.set(entry.sheetIndex, []);
     }
-    if (matchingSlots.length > 0) {
-      sheets.push({
-        sheetIndex: p,
-        paginaRegistro: startPageNumber + p,
-        sheetAlreadyStarted: pageRows.some((x) => Boolean(x?.stampata)),
-        rows: matchingSlots,
-      });
-    }
+    sheetsMap.get(entry.sheetIndex).push({
+      id: row.id,
+      partita: row.partita || '',
+      specie: row.specie || '',
+      data: row.data || '',
+      stato: row.stato || 'ATTIVA',
+      fuoriSequenza: Boolean(row.fuoriSequenza),
+      alreadyPrinted: Boolean(row.stampata),
+      slotIndex0: entry.slotIndex0,
+      rigaFoglio: entry.rigaFoglio,
+      numeroGlobale: entry.slotNumber,
+      paginaRegistro: entry.paginaRegistro,
+    });
   }
+
+  const sortedSheetIndices = [...sheetsMap.keys()].sort((a, b) => a - b);
+  const sheets = sortedSheetIndices.map((p) => {
+    const matchingSlots = sheetsMap.get(p).sort((a, b) => a.rigaFoglio - b.rigaFoglio);
+    return {
+      sheetIndex: p,
+      paginaRegistro: startPageNumber + p,
+      sheetAlreadyStarted: printedSheets.has(p),
+      rows: matchingSlots,
+    };
+  });
 
   return {
     mode: reprintSet ? 'reprint' : 'incremental',
@@ -877,27 +1036,52 @@ export function generateRegisterPdf({ type = 'cdm', rows = [], options = {} }) {
   }
 
   // 2) Table Pages (31 rows per page)
-  const rawSheetCount = Math.ceil(rows.length / geom.rowsPerPage);
-  const totalPages = Math.max(minTablePages, rawSheetCount);
+  // In modalità selettiva/incrementale (prestampato A3 o ristampa) usa gli slot autoritativi;
+  // in modalità modulo completo A3/A4 (rigenerazione totale) mantiene l'ordine dell'array (A2).
   const { sx, sy, tx, ty } = computeTransform(geom.tableCrop);
-
   let sheetIndicesToEmit = [];
+  let selectiveSheetSlots = null; // Map<sheetIndex, Array<row|null>(31)>
+  let selectivePrintedSheets = null;
+
   if (isSelectivePrint) {
-    for (let p = 0; p < rawSheetCount; p++) {
-      const pageRows = rows.slice(p * geom.rowsPerPage, (p + 1) * geom.rowsPerPage);
+    const inv = verifySlotInvariant(rows, { startPageNumber, rowsPerPage: geom.rowsPerPage });
+    if (!inv.ok) {
+      const c = inv.conflicts[0];
+      throw new Error(
+        `Invariante slot di stampa violato: Pag. ${c.paginaRegistro}, Riga ${c.rigaFoglio} assegnata a più righe.`
+      );
+    }
+    selectiveSheetSlots = new Map();
+    selectivePrintedSheets = new Set();
+    let maxSheetIdx = 0;
+    for (const entry of inv.layout.byRowId.values()) {
+      if (entry.sheetIndex > maxSheetIdx) maxSheetIdx = entry.sheetIndex;
+      if (!selectiveSheetSlots.has(entry.sheetIndex)) {
+        selectiveSheetSlots.set(entry.sheetIndex, new Array(geom.rowsPerPage).fill(null));
+      }
+      selectiveSheetSlots.get(entry.sheetIndex)[entry.slotIndex0] = entry.row;
+      if (entry.alreadyPrinted) selectivePrintedSheets.add(entry.sheetIndex);
+    }
+    const sortedSelectiveSheets = [...selectiveSheetSlots.keys()].sort((a, b) => a - b);
+    for (const p of sortedSelectiveSheets) {
+      const pageRows = selectiveSheetSlots.get(p);
       const hasTarget = pageRows.some((r) => (reprintSet ? reprintSet.has(r?.id) : r && !r.stampata));
       if (hasTarget) sheetIndicesToEmit.push(p);
     }
     if (sheetIndicesToEmit.length === 0) {
       // Nessuna riga nuova da stampare: emette 1 foglio vuoto così il PDF resta formalmente valido
-      sheetIndicesToEmit = [Math.max(0, rawSheetCount - 1)];
+      sheetIndicesToEmit = [maxSheetIdx];
     }
   } else {
+    const rawSheetCount = Math.ceil(rows.length / geom.rowsPerPage);
+    const totalPages = Math.max(minTablePages, rawSheetCount);
     for (let p = 0; p < totalPages; p++) sheetIndicesToEmit.push(p);
   }
 
   for (const p of sheetIndicesToEmit) {
-    const pageRows = rows.slice(p * geom.rowsPerPage, (p + 1) * geom.rowsPerPage);
+    const pageRows = isSelectivePrint
+      ? selectiveSheetSlots.get(p) || new Array(geom.rowsPerPage).fill(null)
+      : rows.slice(p * geom.rowsPerPage, (p + 1) * geom.rowsPerPage);
     const ops = [];
     ops.push(`q ${sx.toFixed(5)} 0 0 ${sy.toFixed(5)} ${tx.toFixed(4)} ${ty.toFixed(4)} cm`);
     if (!isDataOnly) {
@@ -906,7 +1090,11 @@ export function generateRegisterPdf({ type = 'cdm', rows = [], options = {} }) {
     ops.push(inkColorCmd);
 
     // Su foglio prestampato già parzialmente compilato evita di ristampare "Pag. X" sopra quello esistente
-    const sheetHadPrintedRows = isSelectivePrint && isDataOnly && Boolean(pageRows[0]?.stampata) && !(reprintSet && reprintSet.has(pageRows[0]?.id));
+    const sheetHadPrintedRows =
+      isSelectivePrint &&
+      isDataOnly &&
+      selectivePrintedSheets.has(p) &&
+      !(reprintSet && pageRows[0] && reprintSet.has(pageRows[0].id));
     if (showPageNumbers && !sheetHadPrintedRows) {
       const pageNumLabel = `Pag. ${startPageNumber + p}`;
       const fs = 5.6;

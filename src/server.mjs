@@ -12,6 +12,8 @@ import {
   generateCalibrationPdf,
   generateStatsPdf,
   computeIncrementalPrintPlan,
+  computeAuthoritativeSlotLayout,
+  verifySlotInvariant,
   inspectRegisterPdfWarnings,
   REGISTER_GEOMETRY,
 } from './pdfEngine.mjs';
@@ -2132,8 +2134,12 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           }
 
           const volMeta = computeVolumeCoverMeta(openVol, appConfig.registri?.[type]);
-          const usedInVol = state[listKey].filter((r) => r.volumeId === openVol.id).length;
-          if (usedInVol >= volMeta.maxRows) {
+          const volRows = state[listKey].filter((r) => !r.volumeId || r.volumeId === openVol.id);
+          const slotLayout = computeAuthoritativeSlotLayout(volRows, {
+            startPageNumber: volMeta.paginaIniziale,
+            rowsPerPage: REGISTER_GEOMETRY[type].rowsPerPage,
+          });
+          if (volRows.length >= volMeta.maxRows || slotLayout.nextAvailableSlot > volMeta.maxRows) {
             return sendJson(res, 409, {
               ok: false,
               code: 'VOLUME_PIENO',
@@ -2269,20 +2275,22 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           // richiede conferma esplicita ("Registro già stampato: vuoi stampare comunque?").
           const normTargetPartita = String(valRes.normalized.partita || '').trim().toLowerCase();
           const sameLottoIndices = [];
-          if (normTargetPartita) {
-            state[listKey].forEach((r, idx) => {
-              if (
-                (!r.volumeId || r.volumeId === openVol.id) &&
-                String(r.partita || '').trim().toLowerCase() === normTargetPartita
-              ) {
+          let lastPrintedIdxInVol = -1;
+          state[listKey].forEach((r, idx) => {
+            if (!r.volumeId || r.volumeId === openVol.id) {
+              if (r.stampata === true) {
+                lastPrintedIdxInVol = idx;
+              }
+              if (normTargetPartita && String(r.partita || '').trim().toLowerCase() === normTargetPartita) {
                 sameLottoIndices.push(idx);
               }
-            });
-          }
+            }
+          });
 
           let queuedToExistingLotto = false;
           let alreadyPrintedOnOfficial = false;
           let targetInsertIndex = null;
+          let isFuoriSequenza = false;
 
           if (sameLottoIndices.length > 0 && !payload._keepExactPosition) {
             const lastSameLottoIdx = sameLottoIndices[sameLottoIndices.length - 1];
@@ -2302,7 +2310,13 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
                 error: `Registro già stampato su registro ufficiale per il Lotto/Partita "${valRes.normalized.partita}". Vuoi stampare comunque e aggiungere la riga?`,
               });
             }
-            targetInsertIndex = lastSameLottoIdx + 1;
+            // A2: se esistono righe già stampate successive al lotto, non inserire MAI in mezzo ma dopo l'ultima riga stampata del volume
+            if (lastPrintedIdxInVol > lastSameLottoIdx) {
+              targetInsertIndex = lastPrintedIdxInVol + 1;
+              isFuoriSequenza = true;
+            } else {
+              targetInsertIndex = lastSameLottoIdx + 1;
+            }
             queuedToExistingLotto = true;
           }
 
@@ -2334,6 +2348,10 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           delete newRow._autoPartita;
           delete newRow._operatore;
           delete newRow.operatore;
+          delete newRow.stampataPagina;
+          delete newRow.stampataRigaFoglio;
+          delete newRow.stampataAt;
+          delete newRow.stampataDa;
 
           if (payload.rettificaDi) {
             newRow.rettificaDi = String(payload.rettificaDi);
@@ -2343,13 +2361,28 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             state[listKey].splice(targetInsertIndex, 0, newRow);
           } else if (payload._insertAfterId) {
             const idx = state[listKey].findIndex((r) => r.id === payload._insertAfterId);
-            if (idx !== -1) state[listKey].splice(idx + 1, 0, newRow);
-            else state[listKey].push(newRow);
+            if (idx !== -1) {
+              const safeIdx = Math.max(idx + 1, lastPrintedIdxInVol + 1);
+              if (safeIdx > idx + 1) isFuoriSequenza = true;
+              state[listKey].splice(safeIdx, 0, newRow);
+            } else {
+              state[listKey].push(newRow);
+            }
           } else if (Number.isInteger(payload._insertAtIndex)) {
-            const clampedIdx = Math.max(0, Math.min(state[listKey].length, payload._insertAtIndex));
-            state[listKey].splice(clampedIdx, 0, newRow);
+            const desiredIdx = Math.max(0, Math.min(state[listKey].length, payload._insertAtIndex));
+            const safeIdx = Math.max(desiredIdx, lastPrintedIdxInVol + 1);
+            if (safeIdx > desiredIdx) isFuoriSequenza = true;
+            state[listKey].splice(safeIdx, 0, newRow);
           } else {
             state[listKey].push(newRow);
+          }
+
+          if (isFuoriSequenza) {
+            newRow.fuoriSequenza = true;
+            valRes.warnings = {
+              ...(valRes.warnings || {}),
+              fuoriSequenza: `La riga "${newRow.partita}" è stata accodata dopo l'ultima riga già stampata del volume (fuori sequenza logica) per non sovrascrivere righe già impresse sul foglio prestampato.`,
+            };
           }
 
           // Aggiorna automaticamente anagrafiche specie/destinatari/zone/sigle se nuove (2.4)
@@ -2530,20 +2563,49 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             }
 
             const openVolForRett = getActiveOpenVolume(state, type) || rowVol;
+            if (openVolForRett) {
+              const rettMeta = computeVolumeCoverMeta(openVolForRett, appConfig.registri?.[type]);
+              const rettVolRows = state[listKey].filter((r) => !r.volumeId || r.volumeId === openVolForRett.id);
+              const rettSlots = computeAuthoritativeSlotLayout(rettVolRows, {
+                startPageNumber: rettMeta.paginaIniziale,
+                rowsPerPage: REGISTER_GEOMETRY[type].rowsPerPage,
+              });
+              if (rettVolRows.length >= rettMeta.maxRows || rettSlots.nextAvailableSlot > rettMeta.maxRows) {
+                state[listKey][idx] = prima;
+                return sendJson(res, 409, {
+                  ok: false,
+                  code: 'VOLUME_PIENO',
+                  error: `Impossibile creare la riga sostitutiva: il volume corrente è completo (${rettMeta.maxRows} righe).`,
+                });
+              }
+            }
+            let lastPrintedInRettVol = -1;
+            const targetRettVolId = openVolForRett ? openVolForRett.id : existing.volumeId;
+            state[listKey].forEach((r, rIdx) => {
+              if ((!r.volumeId || r.volumeId === targetRettVolId) && r.stampata === true) {
+                lastPrintedInRettVol = rIdx;
+              }
+            });
+            const rettInsertIdx = Math.max(idx + 1, lastPrintedInRettVol + 1);
             rettificaRow = {
               id: crypto.randomUUID(),
               ...valRett.normalized,
-              volumeId: openVolForRett ? openVolForRett.id : existing.volumeId,
+              volumeId: targetRettVolId,
               rowVersion: 1,
               stato: 'ATTIVA',
               stampata: false,
+              ...(rettInsertIdx > idx + 1 ? { fuoriSequenza: true } : {}),
               rettificaDi: existing.id,
               rettificaPartita: prima.partita,
               createdAt: nowIso,
               creatoDa: operatore,
             };
+            delete rettificaRow.stampataPagina;
+            delete rettificaRow.stampataRigaFoglio;
+            delete rettificaRow.stampataAt;
+            delete rettificaRow.stampataDa;
             existing.sostituitaDa = rettificaRow.id;
-            state[listKey].splice(idx + 1, 0, rettificaRow);
+            state[listKey].splice(rettInsertIdx, 0, rettificaRow);
           }
 
           syncCatalogsAndFlatArrays(state);
@@ -2628,6 +2690,20 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
                   code: 'RIGA_STAMPATA_UFFICIALE',
                   error:
                     'Riga già stampata su registro ufficiale: non può essere eliminata o sostituita senza opzione "Forzatura".',
+                });
+              }
+            } else {
+              // A2: vieta eliminazione o sostituzione di righe non stampate quando precedono righe già stampate nel volume
+              const hasPrintedAfter = state[listKey]
+                .slice(idx + 1)
+                .some((r) => (!r.volumeId || r.volumeId === existing.volumeId) && r.stampata === true);
+              if (hasPrintedAfter) {
+                return sendJson(res, 409, {
+                  ok: false,
+                  code: 'ELIMINAZIONE_SPOSTA_RIGHE_STAMPATE',
+                  suggestStorno: true,
+                  error:
+                    'Impossibile eliminare o sostituire questa riga perché nel volume seguono righe già stampate sul registro ufficiale (lo spostamento altererebbe gli slot fisici). Usa invece "🚫 Storna" per annullare la riga mantenendone la posizione.',
                 });
               }
             }
@@ -2800,6 +2876,11 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               rowVersion: (existing.rowVersion || 1) + 1,
               stato: existing.stato || 'ATTIVA',
               stampata: Boolean(existing.stampata),
+              ...(existing.stampataPagina !== undefined ? { stampataPagina: existing.stampataPagina } : {}),
+              ...(existing.stampataRigaFoglio !== undefined ? { stampataRigaFoglio: existing.stampataRigaFoglio } : {}),
+              ...(existing.stampataAt !== undefined ? { stampataAt: existing.stampataAt } : {}),
+              ...(existing.stampataDa !== undefined ? { stampataDa: existing.stampataDa } : {}),
+              ...(existing.fuoriSequenza ? { fuoriSequenza: true } : {}),
               updatedAt: new Date().toISOString(),
               modificatoDa: operatore,
             };
@@ -3063,8 +3144,12 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             });
           }
           const csmMeta = computeVolumeCoverMeta(openCsmVol, appConfig.registri?.csm);
-          const usedInCsmVol = state.csmRows.filter((r) => r.volumeId === openCsmVol.id).length;
-          if (usedInCsmVol >= csmMeta.maxRows) {
+          const csmVolRows = state.csmRows.filter((r) => !r.volumeId || r.volumeId === openCsmVol.id);
+          const csmSlots = computeAuthoritativeSlotLayout(csmVolRows, {
+            startPageNumber: csmMeta.paginaIniziale,
+            rowsPerPage: REGISTER_GEOMETRY.csm.rowsPerPage,
+          });
+          if (csmVolRows.length >= csmMeta.maxRows || csmSlots.nextAvailableSlot > csmMeta.maxRows) {
             return sendJson(res, 409, {
               code: 'VOLUME_PIENO',
               error: `Il volume CSM corrente (n° ${openCsmVol.numero}) è completo (${csmMeta.maxRows} righe). Chiudi il volume CSM e apri il successivo.`,
@@ -3253,15 +3338,54 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           const startPageNumber = targetVol
             ? Number(targetVol.paginaIniziale) || 1
             : Number(state.settings?.[type]?.startPageNumber) || 1;
+          const maxPageNumber = targetVol ? Number(targetVol.paginaFinale) || Infinity : Infinity;
           const rowsPerPage = REGISTER_GEOMETRY[type].rowsPerPage;
+
+          // A2: calcola gli slot autoritativi e verifica l'invariante di univocità (volume, pagina, riga)
+          const inv = verifySlotInvariant(volRows, {
+            startPageNumber,
+            rowsPerPage,
+            volumeId: targetVol?.id || type,
+          });
+          if (!inv.ok) {
+            const c = inv.conflicts[0];
+            return sendJson(res, 409, {
+              ok: false,
+              code: 'CONFLITTO_SLOT_STAMPA',
+              error: `Conflitto slot sul registro ufficiale: Pag. ${c.paginaRegistro}, Riga ${c.rigaFoglio} risulta assegnata a più righe.`,
+            });
+          }
+
+          for (const row of volRows) {
+            if (!targetSet.has(row.id) || row.stampata === true) continue;
+            const slot = inv.layout.byRowId.get(row.id);
+            if (slot && slot.paginaRegistro > maxPageNumber) {
+              return sendJson(res, 409, {
+                ok: false,
+                code: 'VOLUME_PIENO',
+                error: `La riga "${row.partita}" cade su Pag. ${slot.paginaRegistro}, oltre la pagina finale (${maxPageNumber}) del volume corrente.`,
+              });
+            }
+          }
+
           const nowIso = new Date().toISOString();
           const markedRows = [];
 
           registerOperatoreInList(state, operatore);
-          volRows.forEach((row, idx) => {
-            if (!targetSet.has(row.id)) return;
-            const pagina = startPageNumber + Math.floor(idx / rowsPerPage);
-            const rigaFoglio = (idx % rowsPerPage) + 1;
+          for (const row of volRows) {
+            if (!targetSet.has(row.id)) continue;
+            // Se la riga era già stampata con coordinate autoritative, non sovrascriverle mai
+            if (
+              row.stampata === true &&
+              Number.isInteger(row.stampataPagina) &&
+              Number.isInteger(row.stampataRigaFoglio)
+            ) {
+              continue;
+            }
+            const slot = inv.layout.byRowId.get(row.id);
+            if (!slot) continue;
+            const pagina = slot.paginaRegistro;
+            const rigaFoglio = slot.rigaFoglio;
             row.stampata = true;
             row.stampataAt = nowIso;
             row.stampataPagina = pagina;
@@ -3274,7 +3398,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               pagina,
               rigaFoglio,
             });
-          });
+          }
 
           syncCatalogsAndFlatArrays(state);
           await saveStore(state, dataDir);

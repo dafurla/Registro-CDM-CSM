@@ -62,19 +62,52 @@ export async function runIntegrityCheck({ state, dataDir }) {
   checkRegister('cdm', cdmRows);
   checkRegister('csm', csmRows);
 
-  // 1b) Controllo riferimenti ai volumi (3.2)
-  if (Array.isArray(state?.volumes) && state.volumes.length > 0) {
-    const volById = new Map(state.volumes.map((v) => [v.id, v]));
-    for (const [type, rows] of [
-      ['cdm', cdmRows],
-      ['csm', csmRows],
-    ]) {
-      rows.forEach((r, idx) => {
-        if (!r.volumeId || !volById.has(r.volumeId)) {
-          errors.push(`${type.toUpperCase()} riga #${idx + 1} (${r.partita}): riferimento volume mancante o inesistente (${r.volumeId || 'vuoto'}).`);
+  // 1b) Controllo riferimenti ai volumi (3.2) e coerenza slot di stampa autoritativi (A2)
+  const volById = new Map(
+    Array.isArray(state?.volumes) ? state.volumes.map((v) => [v.id, v]) : []
+  );
+  const checkVolumes = volById.size > 0;
+  for (const [type, rows] of [
+    ['cdm', cdmRows],
+    ['csm', csmRows],
+  ]) {
+    const seenPrintedSlots = new Map(); // "volKey:pagina:riga" -> label riga precedente
+    rows.forEach((r, idx) => {
+      const posLabel = `${type.toUpperCase()} riga #${idx + 1} (${r.partita || 'senza partita'})`;
+      const vol = r.volumeId ? volById.get(r.volumeId) : null;
+      if (checkVolumes && (!r.volumeId || !vol)) {
+        errors.push(
+          `${type.toUpperCase()} riga #${idx + 1} (${r.partita}): riferimento volume mancante o inesistente (${r.volumeId || 'vuoto'}).`
+        );
+      }
+      if (r.stampata === true) {
+        const pag = r.stampataPagina;
+        const rig = r.stampataRigaFoglio;
+        if (!Number.isInteger(pag) || pag < 1 || !Number.isInteger(rig) || rig < 1 || rig > 31) {
+          errors.push(
+            `${posLabel}: riga marcata stampata con posizione di stampa mancante o incoerente (stampataPagina=${pag ?? 'vuoto'}, stampataRigaFoglio=${rig ?? 'vuoto'}).`
+          );
+        } else {
+          if (vol) {
+            const minP = Number(vol.paginaIniziale) || 1;
+            const maxP = Number(vol.paginaFinale) || Infinity;
+            if (pag < minP || pag > maxP) {
+              errors.push(
+                `${posLabel}: stampataPagina (${pag}) fuori dall'intervallo pagine (${minP}–${maxP}) del volume ${vol.id}.`
+              );
+            }
+          }
+          const slotKey = `${r.volumeId || type}:${pag}:${rig}`;
+          if (seenPrintedSlots.has(slotKey)) {
+            errors.push(
+              `${posLabel}: slot di stampa duplicato (Pag. ${pag}, Riga ${rig}) già assegnato a ${seenPrintedSlots.get(slotKey)}.`
+            );
+          } else {
+            seenPrintedSlots.set(slotKey, posLabel);
+          }
         }
-      });
-    }
+      }
+    });
   }
 
   // 2) Controllo Quadratura (eventuali giacenze negative)

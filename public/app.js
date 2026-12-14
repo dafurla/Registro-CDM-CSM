@@ -1140,6 +1140,11 @@ function renderRegisterTable(type) {
       if (f.bold) classes.push('bold');
       if (isHit) classes.push('input-search-hit');
 
+      const fuoriSeqBadge =
+        f.key === 'partita' && row.fuoriSequenza
+          ? `<div style="font-size:10px;color:#b45309;font-weight:700;margin-top:2px;" title="Riga accodata dopo righe già stampate del volume per preservare gli slot fisici del prestampato A3">⚠️ Fuori seq.</div>`
+          : '';
+
       cellsParts.push(`
         <td style="min-width:${f.width || '75px'}" class="${isHit ? 'cell-search-hit' : ''}" ${f.key === 'note' ? 'data-col-note="1"' : ''} ${extraHint ? `title="${escapeHtml(extraHint)}"` : ''}>
           <input
@@ -1152,6 +1157,7 @@ function renderRegisterTable(type) {
             ${rowLocked || f.readonly ? 'readonly' : ''}
             ${isCancelled ? 'disabled' : ''}
           />
+          ${fuoriSeqBadge}
           ${isHit ? `<div class="cell-hit-preview">${hitPreviewHtml}</div>` : ''}
         </td>
       `);
@@ -1806,12 +1812,25 @@ async function refreshPdfTruncationWarnings(type) {
       banner.textContent = '';
     } else {
       banner.classList.remove('hidden');
-      const first = warns
-        .slice(0, 3)
-        .map((w) => `Partita ${w.partita} (${w.colonna})`)
-        .join(', ');
-      banner.textContent =
-        `⚠️ Avviso prima della stampa: ${warns.length} cella/e superano le 2 righe a 7 pt e vengono troncate con "…" (${first}${warns.length > 3 ? '...' : ''}).`;
+      const truncWarns = warns.filter((w) => w.tipo !== 'FUORI_SEQUENZA');
+      const seqWarns = warns.filter((w) => w.tipo === 'FUORI_SEQUENZA');
+      const parts = [];
+      if (truncWarns.length > 0) {
+        const first = truncWarns
+          .slice(0, 3)
+          .map((w) => `Partita ${w.partita} (${w.colonna})`)
+          .join(', ');
+        parts.push(
+          `${truncWarns.length} cella/e superano le 2 righe a 7 pt e vengono troncate con "…" (${first}${truncWarns.length > 3 ? '...' : ''})`
+        );
+      }
+      if (seqWarns.length > 0) {
+        const seqPartite = [...new Set(seqWarns.map((w) => w.partita))].join(', ');
+        parts.push(
+          `${seqWarns.length} riga/e accodata/e fuori sequenza dopo righe già stampate (Lotto/Partita: ${seqPartite})`
+        );
+      }
+      banner.textContent = `⚠️ Avviso prima della stampa: ${parts.join(' — ')}.`;
     }
     return warns;
   } catch {
@@ -1925,8 +1944,14 @@ async function refreshIncrementalPrintModalView() {
   if (warnOut.warnings?.length) {
     truncAlert.classList.remove('hidden');
     truncAlert.textContent =
-      `⚠️ Attenzione: ${warnOut.warnings.length} cella/e vengono troncate con "…" oltre il limite di 7 pt: ` +
-      warnOut.warnings.map((w) => `Partita ${w.partita} (${w.colonna}: "${w.stampato}")`).join('; ');
+      `⚠️ Attenzione prima della stampa: ` +
+      warnOut.warnings
+        .map((w) =>
+          w.tipo === 'FUORI_SEQUENZA'
+            ? w.messaggio || `Partita ${w.partita}: riga accodata fuori sequenza dopo righe già stampate`
+            : `Partita ${w.partita} (${w.colonna} troncata: "${w.stampato}")`
+        )
+        .join('; ');
   } else {
     truncAlert.classList.add('hidden');
   }
@@ -2785,7 +2810,13 @@ async function submitNewRowRequest(type, payload) {
   schedulePreviewUpdate(true);
 
   if (out.queuedToExistingLotto) {
-    showToast(`✓ Riga aggiunta e accodata al Lotto / Partita ${out.row.partita} (${type.toUpperCase()})!`);
+    if (out.row?.fuoriSequenza) {
+      showToast(
+        `⚠️ Riga "${out.row.partita}" accodata dopo l'ultima riga già stampata del volume (fuori sequenza logica) per preservare gli slot fisici!`
+      );
+    } else {
+      showToast(`✓ Riga aggiunta e accodata al Lotto / Partita ${out.row.partita} (${type.toUpperCase()})!`);
+    }
   } else {
     const warnMsgs = Object.values(out.warnings || {});
     if (warnMsgs.length > 0) {
