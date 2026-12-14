@@ -1084,7 +1084,15 @@ function verifyForzaturaPassword(candidate) {
   return crypto.timingSafeEqual(candDigest, FORZATURA_EXPECTED_DIGEST);
 }
 
-export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } = {}) {
+export function createAppServer({
+  dataDir = DEFAULT_DATA_DIR,
+  isHttps = false,
+  storeSaver = saveStore,
+  configSaver = saveConfig,
+  usersSaver = saveUsers,
+  auditAppender = appendAuditEvent,
+  auditRetryMs = 2000,
+} = {}) {
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
   const authSessions = createAuthSessionManager();
@@ -1094,11 +1102,171 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
   let state = initialLoad.readOnlyCorrupt
     ? initialLoad.state
     : migrateStateObject(initialLoad.state, appConfig);
+  if (!initialLoad.readOnlyCorrupt) {
+    ensureVolumesAndRowLinks(state, appConfig);
+  }
   let systemAlert = initialLoad.systemAlert;
   let readOnlyCorrupt = initialLoad.readOnlyCorrupt;
   let activePort = null;
   let activeHost = '127.0.0.1';
   let lastIntegrityReport = null;
+
+  // A3: Coda di retry in memoria per eventi audit post-commit non scritti + segnalazione systemAlert
+  const pendingAuditQueue = [];
+  let auditFlushInFlight = false;
+  let auditRetryTimer = null;
+
+  const scheduleAuditRetry = () => {
+    if (auditRetryTimer || pendingAuditQueue.length === 0) return;
+    auditRetryTimer = setTimeout(() => {
+      auditRetryTimer = null;
+      flushPendingAuditQueue().catch(() => {});
+    }, auditRetryMs);
+    if (typeof auditRetryTimer.unref === 'function') {
+      auditRetryTimer.unref();
+    }
+  };
+
+  const flushPendingAuditQueue = async () => {
+    if (auditFlushInFlight) return;
+    auditFlushInFlight = true;
+    try {
+      while (pendingAuditQueue.length > 0) {
+        const nextEv = pendingAuditQueue[0];
+        try {
+          await auditAppender(dataDir, nextEv);
+          pendingAuditQueue.shift();
+        } catch (auditErr) {
+          console.error('[ERRORE SCRITTURA AUDIT] Evento audit non scritto su disco:', auditErr);
+          systemAlert = {
+            level: 'error',
+            code: 'AUDIT_WRITE_FAILED',
+            message: `Evento audit non scritto su disco (${pendingAuditQueue.length} evento/i in coda di retry). Verifica lo spazio disponibile e i permessi della cartella dati.`,
+            pendingCount: pendingAuditQueue.length,
+            timestamp: new Date().toISOString(),
+          };
+          scheduleAuditRetry();
+          return;
+        }
+      }
+      if (systemAlert?.code === 'AUDIT_WRITE_FAILED') {
+        systemAlert = null;
+      }
+    } finally {
+      auditFlushInFlight = false;
+    }
+  };
+
+  const recordAuditEvents = async (events) => {
+    const list = Array.isArray(events) ? events : [events];
+    for (const ev of list) {
+      if (!ev) continue;
+      pendingAuditQueue.push({
+        ...ev,
+        timestamp: ev.timestamp || new Date().toISOString(),
+      });
+    }
+    if (pendingAuditQueue.length > 0) {
+      await flushPendingAuditQueue();
+    }
+  };
+
+  const stopBackgroundTimers = () => {
+    if (auditRetryTimer) {
+      clearTimeout(auditRetryTimer);
+      auditRetryTimer = null;
+    }
+  };
+
+  /**
+   * Helper transazionale unico (A3) eseguito dentro withStoreLock:
+   * 1) Clona state / appConfig / users richiesti;
+   * 2) Applica la mutazione sui cloni (nessuna modifica allo stato vivo in RAM in caso di abort o errore I/O);
+   * 3) Salva su disco i cloni modificati (ripristinando il file precedente in caso di scrittura multi-file fallita a metà);
+   * 4) SOLO se il salvataggio riesce aggiorna i riferimenti in memoria ed esegue afterCommit;
+   * 5) Scrive in ordine cronologico gli eventi audit accodati (inclusi eventuali eventi di forzatura).
+   */
+  const commitMutation = (
+    { touchState = true, touchConfig = false, touchUsers = false } = {},
+    mutatorFn
+  ) =>
+    withStoreLock(dataDir, async () => {
+      const draftState = touchState ? structuredClone(state) : state;
+      const draftConfig = touchConfig ? structuredClone(appConfig) : appConfig;
+      const draftUsers = touchUsers ? structuredClone(users) : users;
+      const queuedAuditEvents = [];
+      let shouldSaveState = touchState;
+      let shouldSaveConfig = touchConfig;
+      let shouldSaveUsers = touchUsers;
+
+      const queueAudit = (...evts) => {
+        for (const ev of evts) {
+          if (ev) queuedAuditEvents.push(ev);
+        }
+      };
+      const skipSave = ({ state: skState = false, config: skCfg = false, users: skUsr = false } = {}) => {
+        if (skState) shouldSaveState = false;
+        if (skCfg) shouldSaveConfig = false;
+        if (skUsr) shouldSaveUsers = false;
+      };
+      const abort = (responseValue) => ({ aborted: true, response: responseValue });
+
+      const outcome = await mutatorFn({
+        draftState,
+        draftConfig,
+        draftUsers,
+        queueAudit,
+        skipSave,
+        abort,
+      });
+
+      if (outcome && outcome.aborted) {
+        return outcome.response;
+      }
+
+      const dbFile = path.join(dataDir, 'archivio_clam.json');
+      const prevDbRaw =
+        shouldSaveState && shouldSaveConfig && fs.existsSync(dbFile)
+          ? await fs.promises.readFile(dbFile, 'utf8')
+          : null;
+
+      let persistedConfig = draftConfig;
+      if (shouldSaveState) {
+        await storeSaver(draftState, dataDir);
+      }
+      if (shouldSaveConfig) {
+        try {
+          persistedConfig = await configSaver(draftConfig, dataDir);
+        } catch (cfgErr) {
+          if (shouldSaveState && prevDbRaw !== null) {
+            try {
+              await fs.promises.writeFile(dbFile, prevDbRaw, 'utf8');
+            } catch {}
+          }
+          throw cfgErr;
+        }
+      }
+      if (shouldSaveUsers) {
+        await usersSaver(draftUsers, dataDir);
+      }
+
+      if (shouldSaveState) state = draftState;
+      if (shouldSaveConfig) appConfig = persistedConfig;
+      if (shouldSaveUsers) users = draftUsers;
+
+      if (typeof outcome?.afterCommit === 'function') {
+        outcome.afterCommit({ state, appConfig, users });
+      }
+
+      if (queuedAuditEvents.length > 0) {
+        await recordAuditEvents(queuedAuditEvents);
+      }
+
+      if (typeof outcome?.respond === 'function') {
+        return outcome.respond({ state, appConfig, users });
+      }
+      return outcome;
+    });
 
   const isAuthEnabled = () =>
     Boolean(appConfig.rete?.abilitaLan || appConfig.rete?.richiediAutenticazione);
@@ -1261,30 +1429,36 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         }
         const payload = await readJsonObject(req);
 
-        return await withStoreLock(dataDir, async () => {
-          if (users.length > 0) {
-            return sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' });
-          }
-          const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, users);
-          if (!val.ok) return sendJson(res, 422, { error: val.error });
+        return await commitMutation(
+          { touchState: false, touchUsers: true },
+          async ({ draftUsers, queueAudit, abort }) => {
+            if (draftUsers.length > 0) {
+              return abort(sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' }));
+            }
+            const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, draftUsers);
+            if (!val.ok) return abort(sendJson(res, 422, { error: val.error }));
 
-          users.push(val.user);
-          await saveUsers(users, dataDir);
-          const sess = authSessions.createSession(val.user.id, appConfig.rete?.sessioneDurataOre || 12);
-          await appendAuditEvent(dataDir, {
-            utente: val.user.nomeCompleto,
-            azione: 'CREAZIONE_UTENTE_ADMIN',
-            dettagli: { username: val.user.username, ruolo: 'admin' },
-          });
-          res.writeHead(201, {
-            'Content-Type': 'application/json; charset=utf-8',
-            'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
-            'Cache-Control': 'no-store',
-          });
-          return res.end(
-            JSON.stringify({ ok: true, user: sanitizeUser(val.user), token: sess.token })
-          );
-        });
+            draftUsers.push(val.user);
+            queueAudit({
+              utente: val.user.nomeCompleto,
+              azione: 'CREAZIONE_UTENTE_ADMIN',
+              dettagli: { username: val.user.username, ruolo: 'admin' },
+            });
+            return {
+              respond: () => {
+                const sess = authSessions.createSession(val.user.id, appConfig.rete?.sessioneDurataOre || 12);
+                res.writeHead(201, {
+                  'Content-Type': 'application/json; charset=utf-8',
+                  'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
+                  'Cache-Control': 'no-store',
+                });
+                return res.end(
+                  JSON.stringify({ ok: true, user: sanitizeUser(val.user), token: sess.token })
+                );
+              },
+            };
+          }
+        );
       }
 
       if (pathname === '/api/auth/login' && req.method === 'POST') {
@@ -1303,7 +1477,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
         if (!verifyUserPasswordConstantTime(pwd, found)) {
           authSessions.recordFailedLogin(clientIp);
-          await appendAuditEvent(dataDir, {
+          await recordAuditEvents({
             utente: uname.slice(0, 60) || 'sconosciuto',
             azione: 'LOGIN_FALLITO',
             dettagli: { ip: clientIp },
@@ -1313,7 +1487,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
         authSessions.clearFailedLogins(clientIp);
         const sess = authSessions.createSession(found.id, appConfig.rete?.sessioneDurataOre || 12);
-        await appendAuditEvent(dataDir, {
+        await recordAuditEvents({
           utente: found.nomeCompleto || found.username,
           azione: 'LOGIN_UTENTE',
           dettagli: { username: found.username, ruolo: found.ruolo, ip: clientIp },
@@ -1330,7 +1504,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const authUser = getAuthenticatedUser(req);
         authSessions.destroySession(req);
         if (authUser) {
-          await appendAuditEvent(dataDir, {
+          await recordAuditEvents({
             utente: authUser.nomeCompleto || authUser.username,
             azione: 'LOGOUT_UTENTE',
             dettagli: { username: authUser.username },
@@ -1388,7 +1562,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const pwd = typeof payload.password === 'string' ? payload.password : '';
         if (!verifyForzaturaPassword(pwd)) {
           forzaturaLimiter.recordFailedLogin(clientIp);
-          await appendAuditEvent(dataDir, {
+          await recordAuditEvents({
             utente: operatore,
             azione: 'FORZATURA_PASSWORD_ERRATA',
             registro: payload.registro || null,
@@ -1441,42 +1615,50 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             });
           }
           const operatore = resolveOperatore(req, payload) || 'Amministratore';
-          return await withStoreLock(dataDir, async () => {
-            const prima = structuredClone(appConfig);
-            appConfig = await saveConfig(val.config, dataDir);
+          return await commitMutation(
+            { touchState: !readOnlyCorrupt, touchConfig: true },
+            async ({ draftState, draftConfig, queueAudit, skipSave }) => {
+              const prima = structuredClone(draftConfig);
+              Object.assign(draftConfig, val.config);
 
-            // Aggiorna la pagina finale del volume aperto se paginePerVolume è cambiato e contiene le righe già presenti
-            let stateTouched = false;
-            for (const reg of ['cdm', 'csm']) {
-              const openV = getActiveOpenVolume(state, reg);
-              if (openV) {
-                const listKey = reg === 'cdm' ? 'cdmRows' : 'csmRows';
-                const used = state[listKey].filter((r) => r.volumeId === openV.id).length;
-                const minPagesNeeded = Math.max(1, Math.ceil(used / REGISTER_GEOMETRY[reg].rowsPerPage));
-                const targetPages = Math.max(minPagesNeeded, appConfig.registri[reg].paginePerVolume);
-                const newEnd = openV.paginaIniziale + targetPages - 1;
-                if (openV.paginaFinale !== newEnd) {
-                  openV.paginaFinale = newEnd;
-                  stateTouched = true;
+              // Aggiorna la pagina finale del volume aperto se paginePerVolume è cambiato e contiene le righe già presenti
+              let stateTouched = false;
+              if (!readOnlyCorrupt) {
+                for (const reg of ['cdm', 'csm']) {
+                  const openV = getActiveOpenVolume(draftState, reg);
+                  if (openV) {
+                    const listKey = reg === 'cdm' ? 'cdmRows' : 'csmRows';
+                    const used = draftState[listKey].filter((r) => r.volumeId === openV.id).length;
+                    const minPagesNeeded = Math.max(1, Math.ceil(used / REGISTER_GEOMETRY[reg].rowsPerPage));
+                    const targetPages = Math.max(minPagesNeeded, draftConfig.registri[reg].paginePerVolume);
+                    const newEnd = openV.paginaIniziale + targetPages - 1;
+                    if (openV.paginaFinale !== newEnd) {
+                      openV.paginaFinale = newEnd;
+                      stateTouched = true;
+                    }
+                  }
                 }
               }
-            }
-            if (stateTouched && !readOnlyCorrupt) {
-              await saveStore(state, dataDir);
-            }
+              if (!stateTouched) {
+                skipSave({ state: true });
+              }
 
-            await appendAuditEvent(dataDir, {
-              utente: operatore,
-              azione: 'MODIFICA_CONFIGURAZIONE',
-              prima,
-              dopo: appConfig,
-            });
-            return sendJson(res, 200, {
-              ok: true,
-              config: appConfig,
-              volumesSummary: buildVolumesSummary(state, appConfig),
-            });
-          });
+              queueAudit({
+                utente: operatore,
+                azione: 'MODIFICA_CONFIGURAZIONE',
+                prima,
+                dopo: structuredClone(draftConfig),
+              });
+              return {
+                respond: ({ state: committedState, appConfig: committedCfg }) =>
+                  sendJson(res, 200, {
+                    ok: true,
+                    config: committedCfg,
+                    volumesSummary: buildVolumesSummary(committedState, committedCfg),
+                  }),
+              };
+            }
+          );
         }
       }
 
@@ -1488,24 +1670,29 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         }
         if (req.method === 'POST') {
           const payload = await readJsonObject(req);
-          const val = validateNewUserPayload(payload, users);
-          if (!val.ok) return sendJson(res, 422, { ok: false, error: val.error });
           const operatore = resolveOperatore(req, payload) || 'Amministratore';
 
-          return await withStoreLock(dataDir, async () => {
-            users.push(val.user);
-            await saveUsers(users, dataDir);
-            await appendAuditEvent(dataDir, {
-              utente: operatore,
-              azione: 'CREAZIONE_UTENTE',
-              dettagli: sanitizeUser(val.user),
-            });
-            return sendJson(res, 201, {
-              ok: true,
-              user: sanitizeUser(val.user),
-              users: users.map(sanitizeUser),
-            });
-          });
+          return await commitMutation(
+            { touchState: false, touchUsers: true },
+            async ({ draftUsers, queueAudit, abort }) => {
+              const val = validateNewUserPayload(payload, draftUsers);
+              if (!val.ok) return abort(sendJson(res, 422, { ok: false, error: val.error }));
+              draftUsers.push(val.user);
+              queueAudit({
+                utente: operatore,
+                azione: 'CREAZIONE_UTENTE',
+                dettagli: sanitizeUser(val.user),
+              });
+              return {
+                respond: ({ users: committedUsers }) =>
+                  sendJson(res, 201, {
+                    ok: true,
+                    user: sanitizeUser(val.user),
+                    users: committedUsers.map(sanitizeUser),
+                  }),
+              };
+            }
+          );
         }
       }
 
@@ -1516,59 +1703,77 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const patch = await readJsonObject(req);
         const operatore = resolveOperatore(req, patch) || 'Amministratore';
 
-        return await withStoreLock(dataDir, async () => {
-          const u = users.find((x) => x.id === targetId);
-          if (!u) return sendJson(res, 404, { error: 'Utente non trovato.' });
+        return await commitMutation(
+          { touchState: false, touchUsers: true },
+          async ({ draftUsers, queueAudit, abort }) => {
+            const u = draftUsers.find((x) => x.id === targetId);
+            if (!u) return abort(sendJson(res, 404, { error: 'Utente non trovato.' }));
 
-          const nextRole = patch.ruolo !== undefined ? patch.ruolo : u.ruolo;
-          const nextActive = patch.attivo !== undefined ? Boolean(patch.attivo) : u.attivo !== false;
-          const remainingAdmins = users.filter(
-            (x) =>
-              x.id !== targetId &&
-              x.ruolo === 'admin' &&
-              x.attivo !== false
-          ).length;
+            const nextRole = patch.ruolo !== undefined ? patch.ruolo : u.ruolo;
+            const nextActive = patch.attivo !== undefined ? Boolean(patch.attivo) : u.attivo !== false;
+            const remainingAdmins = draftUsers.filter(
+              (x) =>
+                x.id !== targetId &&
+                x.ruolo === 'admin' &&
+                x.attivo !== false
+            ).length;
 
-          if ((nextRole !== 'admin' || !nextActive) && u.ruolo === 'admin' && remainingAdmins === 0) {
-            return sendJson(res, 409, {
-              error: 'Impossibile disattivare o declassare l’unico utente Amministratore attivo.',
+            if ((nextRole !== 'admin' || !nextActive) && u.ruolo === 'admin' && remainingAdmins === 0) {
+              return abort(
+                sendJson(res, 409, {
+                  error: 'Impossibile disattivare o declassare l’unico utente Amministratore attivo.',
+                })
+              );
+            }
+
+            let shouldRevokeSessions = false;
+            if (patch.nomeCompleto !== undefined) {
+              const cleanFullName = sanitizeOperatoreName(patch.nomeCompleto);
+              u.nomeCompleto = cleanFullName || u.username;
+            }
+            if (patch.ruolo !== undefined && ROLE_LABELS_IT[patch.ruolo]) {
+              u.ruolo = patch.ruolo;
+            }
+            if (patch.attivo !== undefined) {
+              u.attivo = Boolean(patch.attivo);
+              if (!u.attivo) shouldRevokeSessions = true;
+            }
+            if (patch.newPassword !== undefined && String(patch.newPassword).length > 0) {
+              if (typeof patch.newPassword !== 'string' || patch.newPassword.length < 8) {
+                return abort(sendJson(res, 422, { error: 'La nuova password deve avere almeno 8 caratteri.' }));
+              }
+              if (patch.newPassword.length > MAX_PASSWORD_LENGTH) {
+                return abort(
+                  sendJson(res, 422, {
+                    error: `La nuova password non può superare ${MAX_PASSWORD_LENGTH} caratteri.`,
+                  })
+                );
+              }
+              const { salt, hash } = hashPassword(patch.newPassword);
+              u.passwordSalt = salt;
+              u.passwordHash = hash;
+              shouldRevokeSessions = true;
+            }
+
+            const sanitized = sanitizeUser(u);
+            queueAudit({
+              utente: operatore,
+              azione: 'MODIFICA_UTENTE',
+              dettagli: sanitized,
             });
+            return {
+              afterCommit: () => {
+                if (shouldRevokeSessions) authSessions.revokeUserSessions(u.id);
+              },
+              respond: ({ users: committedUsers }) =>
+                sendJson(res, 200, {
+                  ok: true,
+                  user: sanitized,
+                  users: committedUsers.map(sanitizeUser),
+                }),
+            };
           }
-
-          if (patch.nomeCompleto !== undefined) {
-            const cleanFullName = sanitizeOperatoreName(patch.nomeCompleto);
-            u.nomeCompleto = cleanFullName || u.username;
-          }
-          if (patch.ruolo !== undefined && ROLE_LABELS_IT[patch.ruolo]) {
-            u.ruolo = patch.ruolo;
-          }
-          if (patch.attivo !== undefined) {
-            u.attivo = Boolean(patch.attivo);
-            if (!u.attivo) authSessions.revokeUserSessions(u.id);
-          }
-          if (patch.newPassword !== undefined && String(patch.newPassword).length > 0) {
-            if (typeof patch.newPassword !== 'string' || patch.newPassword.length < 8) {
-              return sendJson(res, 422, { error: 'La nuova password deve avere almeno 8 caratteri.' });
-            }
-            if (patch.newPassword.length > MAX_PASSWORD_LENGTH) {
-              return sendJson(res, 422, {
-                error: `La nuova password non può superare ${MAX_PASSWORD_LENGTH} caratteri.`,
-              });
-            }
-            const { salt, hash } = hashPassword(patch.newPassword);
-            u.passwordSalt = salt;
-            u.passwordHash = hash;
-            authSessions.revokeUserSessions(u.id);
-          }
-
-          await saveUsers(users, dataDir);
-          await appendAuditEvent(dataDir, {
-            utente: operatore,
-            azione: 'MODIFICA_UTENTE',
-            dettagli: sanitizeUser(u),
-          });
-          return sendJson(res, 200, { ok: true, user: sanitizeUser(u), users: users.map(sanitizeUser) });
-        });
+        );
       }
 
       // --- API VOLUMI MULTIPLI DI REGISTRO (3.2) ---
@@ -1611,44 +1816,48 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         }
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-        return await withStoreLock(dataDir, async () => {
-          ensureVolumesAndRowLinks(state, appConfig);
-          const { closedVolume, newVolume } = rolloverToNextVolume(state, type, {
-            config: appConfig,
-            pagineNuovoVolume: validatedPages,
-            modalitaNumerazione: payload.modalitaNumerazione,
-            operatore,
-            noteChiusura: payload.noteChiusura || '',
-          });
+        return await commitMutation(
+          { touchState: true, touchConfig: true },
+          async ({ draftState, draftConfig, queueAudit }) => {
+            ensureVolumesAndRowLinks(draftState, draftConfig);
+            const { closedVolume, newVolume } = rolloverToNextVolume(draftState, type, {
+              config: draftConfig,
+              pagineNuovoVolume: validatedPages,
+              modalitaNumerazione: payload.modalitaNumerazione,
+              operatore,
+              noteChiusura: payload.noteChiusura || '',
+            });
 
-          appConfig.registri[type].numeroRegistro = newVolume.numero;
-          if (
-            payload.modalitaNumerazione === 'continua' ||
-            payload.modalitaNumerazione === 'riparti_da_1'
-          ) {
-            appConfig.registri[type].numerazioneNuovoVolume = payload.modalitaNumerazione;
+            draftConfig.registri[type].numeroRegistro = newVolume.numero;
+            if (
+              payload.modalitaNumerazione === 'continua' ||
+              payload.modalitaNumerazione === 'riparti_da_1'
+            ) {
+              draftConfig.registri[type].numerazioneNuovoVolume = payload.modalitaNumerazione;
+            }
+
+            queueAudit({
+              utente: operatore,
+              azione: 'CAMBIO_VOLUME',
+              registro: type,
+              motivo: payload.noteChiusura || `Chiusura volume e apertura Vol. n° ${newVolume.numero}`,
+              prima: closedVolume,
+              dopo: newVolume,
+            });
+
+            return {
+              respond: ({ state: committedState, appConfig: committedCfg }) =>
+                sendJson(res, 201, {
+                  ok: true,
+                  closedVolume,
+                  newVolume,
+                  volumesSummary: buildVolumesSummary(committedState, committedCfg),
+                  config: committedCfg,
+                  state: committedState,
+                }),
+            };
           }
-          await saveConfig(appConfig, dataDir);
-          await saveStore(state, dataDir);
-
-          await appendAuditEvent(dataDir, {
-            utente: operatore,
-            azione: 'CAMBIO_VOLUME',
-            registro: type,
-            motivo: payload.noteChiusura || `Chiusura volume e apertura Vol. n° ${newVolume.numero}`,
-            prima: closedVolume,
-            dopo: newVolume,
-          });
-
-          return sendJson(res, 201, {
-            ok: true,
-            closedVolume,
-            newVolume,
-            volumesSummary: buildVolumesSummary(state, appConfig),
-            config: appConfig,
-            state,
-          });
-        });
+        );
       }
 
       const volStatusMatch = /^\/api\/volumes\/([^/]+)$/.exec(pathname);
@@ -1659,16 +1868,18 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Amministratore';
 
-        return await withStoreLock(dataDir, async () => {
-          const vol = getVolumeById(state, volId);
-          if (!vol) return sendJson(res, 404, { error: 'Volume non trovato.' });
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          const vol = getVolumeById(draftState, volId);
+          if (!vol) return abort(sendJson(res, 404, { error: 'Volume non trovato.' }));
           const prima = structuredClone(vol);
 
           if (payload.stato === 'archiviato') {
             if (vol.stato === 'aperto') {
-              return sendJson(res, 409, {
-                error: 'Chiudi prima il volume corrente (aprendo il successivo) prima di archiviarlo.',
-              });
+              return abort(
+                sendJson(res, 409, {
+                  error: 'Chiudi prima il volume corrente (aprendo il successivo) prima di archiviarlo.',
+                })
+              );
             }
             vol.stato = 'archiviato';
           }
@@ -1676,20 +1887,22 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             vol.note = String(payload.note).trim();
           }
 
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          queueAudit({
             utente: operatore,
             azione: 'STATO_VOLUME',
             registro: vol.tipo,
             prima,
-            dopo: vol,
+            dopo: structuredClone(vol),
           });
 
-          return sendJson(res, 200, {
-            ok: true,
-            volume: vol,
-            volumesSummary: buildVolumesSummary(state, appConfig),
-          });
+          return {
+            respond: ({ state: committedState, appConfig: committedCfg }) =>
+              sendJson(res, 200, {
+                ok: true,
+                volume: vol,
+                volumesSummary: buildVolumesSummary(committedState, committedCfg),
+              }),
+          };
         });
       }
 
@@ -1848,7 +2061,10 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
       // API: Conferma presa visione avviso di sistema
       if (req.method === 'POST' && pathname === '/api/ack-alert') {
         if (!requireAccess(req, res, 'write_any').ok) return;
-        if (!readOnlyCorrupt) {
+        if (pendingAuditQueue.length > 0) {
+          await flushPendingAuditQueue();
+        }
+        if (!readOnlyCorrupt && pendingAuditQueue.length === 0) {
           systemAlert = null;
         }
         return sendJson(res, 200, { ok: true, systemAlert });
@@ -1903,46 +2119,58 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           return sendJson(res, 400, { error: `File di backup non valido: ${parseErr.message}` });
         }
         const operatore = resolveOperatore(req, bodyObj) || 'Operatore';
-        return await withStoreLock(dataDir, async () => {
-          const dbFile = path.join(dataDir, 'archivio_clam.json');
-          let preRestoreBackupFile = null;
-          if (readOnlyCorrupt && fs.existsSync(dbFile)) {
-            const corruptSave = path.join(dataDir, `archivio_clam.corrotto_${Date.now()}.json`);
-            fs.renameSync(dbFile, corruptSave);
-            preRestoreBackupFile = path.basename(corruptSave);
-          } else if (fs.existsSync(dbFile)) {
-            // Backup preventivo dello stato attuale prima di sovrascrivere con il backup scelto
-            const backupDir = path.join(dataDir, 'backup');
-            await fs.promises.mkdir(backupDir, { recursive: true });
-            preRestoreBackupFile = `pre_ripristino_${Date.now()}.json`;
-            await fs.promises.copyFile(dbFile, path.join(backupDir, preRestoreBackupFile));
+        let preRestoreBackupFile = null;
+        let tempCorruptCopyPath = null;
+        return await commitMutation(
+          { touchState: true },
+          async ({ draftState, queueAudit }) => {
+            const dbFile = path.join(dataDir, 'archivio_clam.json');
+            if (readOnlyCorrupt && fs.existsSync(dbFile)) {
+              tempCorruptCopyPath = path.join(dataDir, `archivio_clam.corrotto_${Date.now()}.json`);
+              await fs.promises.copyFile(dbFile, tempCorruptCopyPath);
+              preRestoreBackupFile = path.basename(tempCorruptCopyPath);
+            } else if (fs.existsSync(dbFile)) {
+              const backupDir = path.join(dataDir, 'backup');
+              await fs.promises.mkdir(backupDir, { recursive: true });
+              preRestoreBackupFile = `pre_ripristino_${Date.now()}.json`;
+              await fs.promises.copyFile(dbFile, path.join(backupDir, preRestoreBackupFile));
+            }
+            for (const k of Object.keys(draftState)) delete draftState[k];
+            Object.assign(draftState, imported);
+            syncCatalogsAndFlatArrays(draftState);
+
+            queueAudit({
+              utente: operatore,
+              azione: 'RIPRISTINO_BACKUP',
+              motivo: `Ripristino guidato da "${sourceName}"`,
+              dettagli: {
+                sourceName,
+                preRestoreBackupFile,
+                cdmCount: draftState.cdmRows.length,
+                csmCount: draftState.csmRows.length,
+              },
+            });
+
+            return {
+              afterCommit: () => {
+                readOnlyCorrupt = false;
+                if (systemAlert?.code !== 'AUDIT_WRITE_FAILED') {
+                  systemAlert = null;
+                }
+              },
+              respond: ({ state: committedState }) =>
+                sendJson(res, 200, {
+                  ok: true,
+                  sourceName,
+                  preRestoreBackupFile,
+                  state: committedState,
+                  systemAlert,
+                  readOnlyCorrupt,
+                  quadratura: getQuadraturaSnapshot(),
+                }),
+            };
           }
-          state = imported;
-          readOnlyCorrupt = false;
-          systemAlert = null;
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
-            utente: operatore,
-            azione: 'RIPRISTINO_BACKUP',
-            motivo: `Ripristino guidato da "${sourceName}"`,
-            dettagli: {
-              sourceName,
-              preRestoreBackupFile,
-              cdmCount: state.cdmRows.length,
-              csmCount: state.csmRows.length,
-            },
-          });
-          return sendJson(res, 200, {
-            ok: true,
-            sourceName,
-            preRestoreBackupFile,
-            state,
-            systemAlert,
-            readOnlyCorrupt,
-            quadratura: getQuadraturaSnapshot(),
-          });
-        });
+        );
       }
 
       // API: Salva SOLO anagrafiche e impostazioni (mai sovrascrittura diretta di cdmRows/csmRows!)
@@ -1955,32 +2183,34 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           return sendJson(res, 400, { ok: false, error: stateErr });
         }
         const operatore = resolveOperatore(req, patch) || 'Operatore';
-        return await withStoreLock(dataDir, async () => {
-          registerOperatoreInList(state, operatore);
-          if (Array.isArray(patch.specie)) state.specie = patch.specie;
-          if (Array.isArray(patch.destinatari)) state.destinatari = patch.destinatari;
-          if (Array.isArray(patch.duratePredefinite)) state.duratePredefinite = patch.duratePredefinite;
-          if (Array.isArray(patch.operatori)) state.operatori = patch.operatori;
-          if (Array.isArray(patch.profiliStampante)) state.profiliStampante = patch.profiliStampante;
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit }) => {
+          registerOperatoreInList(draftState, operatore);
+          if (Array.isArray(patch.specie)) draftState.specie = patch.specie;
+          if (Array.isArray(patch.destinatari)) draftState.destinatari = patch.destinatari;
+          if (Array.isArray(patch.duratePredefinite)) draftState.duratePredefinite = patch.duratePredefinite;
+          if (Array.isArray(patch.operatori)) draftState.operatori = patch.operatori;
+          if (Array.isArray(patch.profiliStampante)) draftState.profiliStampante = patch.profiliStampante;
           if (patch.settings) {
-            state.settings = {
-              cdm: { ...state.settings.cdm, ...(patch.settings.cdm || {}) },
-              csm: { ...state.settings.csm, ...(patch.settings.csm || {}) },
-              general: { ...(state.settings.general || {}), ...(patch.settings.general || {}) },
-              quadratura: { ...(state.settings.quadratura || {}), ...(patch.settings.quadratura || {}) },
+            draftState.settings = {
+              cdm: { ...draftState.settings.cdm, ...(patch.settings.cdm || {}) },
+              csm: { ...draftState.settings.csm, ...(patch.settings.csm || {}) },
+              general: { ...(draftState.settings.general || {}), ...(patch.settings.general || {}) },
+              quadratura: { ...(draftState.settings.quadratura || {}), ...(patch.settings.quadratura || {}) },
             };
           }
           if (patch.catalogs && typeof patch.catalogs === 'object') {
-            state.catalogs = { ...state.catalogs, ...patch.catalogs };
+            draftState.catalogs = { ...draftState.catalogs, ...patch.catalogs };
           }
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          syncCatalogsAndFlatArrays(draftState);
+          queueAudit({
             utente: operatore,
             azione: 'MODIFICA_IMPOSTAZIONI',
             dettagli: { keys: Object.keys(patch) },
           });
-          return sendJson(res, 200, { ok: true, state, quadratura: getQuadraturaSnapshot() });
+          return {
+            respond: ({ state: committedState }) =>
+              sendJson(res, 200, { ok: true, state: committedState, quadratura: getQuadraturaSnapshot() }),
+          };
         });
       }
 
@@ -1993,14 +2223,14 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-        return await withStoreLock(dataDir, async () => {
-          syncCatalogsAndFlatArrays(state);
-          const list = state.catalogs[catType];
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          syncCatalogsAndFlatArrays(draftState);
+          const list = draftState.catalogs[catType];
           let newItem = null;
 
           if (catType === 'specie') {
             const nome = String(payload.nome || '').trim();
-            if (!nome) return sendJson(res, 400, { error: 'Inserisci il nome della specie.' });
+            if (!nome) return abort(sendJson(res, 400, { error: 'Inserisci il nome della specie.' }));
             const existing = list.find((x) => x.nome.toLowerCase() === nome.toLowerCase());
             if (existing) {
               existing.attivo = true;
@@ -2012,7 +2242,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           } else if (catType === 'destinatari') {
             const nome = String(payload.nome || '').trim();
             const indirizzo = String(payload.indirizzo || '').trim();
-            if (!nome) return sendJson(res, 400, { error: 'Inserisci la ragione sociale o nome destinatario.' });
+            if (!nome) return abort(sendJson(res, 400, { error: 'Inserisci la ragione sociale o nome destinatario.' }));
             const existing = list.find(
               (x) =>
                 x.nome.toLowerCase() === nome.toLowerCase() &&
@@ -2029,13 +2259,13 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             const fornitore = String(payload.fornitore || '').trim();
             const zona = String(payload.zona || '').trim();
             const classePredefinita = String(payload.classePredefinita || '').trim().toUpperCase();
-            if (!zona) return sendJson(res, 400, { error: 'Inserisci la zona di produzione.' });
+            if (!zona) return abort(sendJson(res, 400, { error: 'Inserisci la zona di produzione.' }));
             newItem = { id: crypto.randomUUID(), fornitore, zona, classePredefinita, attivo: true };
             list.push(newItem);
           } else if (catType === 'sigleDdr') {
             const sigla = String(payload.sigla || '').trim().toUpperCase();
             const descrizione = String(payload.descrizione || '').trim();
-            if (!sigla) return sendJson(res, 400, { error: 'Inserisci la sigla DdR.' });
+            if (!sigla) return abort(sendJson(res, 400, { error: 'Inserisci la sigla DdR.' }));
             const existing = list.find((x) => x.sigla.toLowerCase() === sigla.toLowerCase());
             if (existing) {
               existing.attivo = true;
@@ -2047,14 +2277,16 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             }
           }
 
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          syncCatalogsAndFlatArrays(draftState);
+          queueAudit({
             utente: operatore,
             azione: 'AGGIUNTA_ANAGRAFICA',
-            dettagli: { catalogo: catType, voce: newItem },
+            dettagli: { catalogo: catType, voce: structuredClone(newItem) },
           });
-          return sendJson(res, 201, { ok: true, item: newItem, state });
+          return {
+            respond: ({ state: committedState }) =>
+              sendJson(res, 201, { ok: true, item: newItem, state: committedState }),
+          };
         });
       }
 
@@ -2066,31 +2298,35 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const patch = req.method === 'PATCH' ? await readJsonObject(req) : null;
         const operatore = resolveOperatore(req, patch || {}) || 'Operatore';
 
-        return await withStoreLock(dataDir, async () => {
-          syncCatalogsAndFlatArrays(state);
-          const list = state.catalogs[catType];
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          syncCatalogsAndFlatArrays(draftState);
+          const list = draftState.catalogs[catType];
           const idx = list.findIndex((x) => x.id === itemId);
-          if (idx === -1) return sendJson(res, 404, { error: 'Voce anagrafica non trovata.' });
+          if (idx === -1) return abort(sendJson(res, 404, { error: 'Voce anagrafica non trovata.' }));
           const targetItem = list[idx];
 
           if (req.method === 'DELETE') {
-            if (isCatalogItemUsed(catType, targetItem, state)) {
-              return sendJson(res, 409, {
-                ok: false,
-                used: true,
-                error:
-                  'Questa voce è già utilizzata nelle registrazioni e non può essere eliminata: usa il pulsante "Disattiva".',
-              });
+            if (isCatalogItemUsed(catType, targetItem, draftState)) {
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  used: true,
+                  error:
+                    'Questa voce è già utilizzata nelle registrazioni e non può essere eliminata: usa il pulsante "Disattiva".',
+                })
+              );
             }
+            const removedCopy = structuredClone(targetItem);
             list.splice(idx, 1);
-            syncCatalogsAndFlatArrays(state);
-            await saveStore(state, dataDir);
-            await appendAuditEvent(dataDir, {
+            syncCatalogsAndFlatArrays(draftState);
+            queueAudit({
               utente: operatore,
               azione: 'RIMOZIONE_ANAGRAFICA',
-              dettagli: { catalogo: catType, voce: targetItem },
+              dettagli: { catalogo: catType, voce: removedCopy },
             });
-            return sendJson(res, 200, { ok: true, state });
+            return {
+              respond: ({ state: committedState }) => sendJson(res, 200, { ok: true, state: committedState }),
+            };
           }
 
           // PATCH: disattiva / riattiva o aggiorna campi descrittivi
@@ -2101,14 +2337,16 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           if (patch.descrizione !== undefined && catType === 'sigleDdr') {
             targetItem.descrizione = String(patch.descrizione).trim();
           }
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          syncCatalogsAndFlatArrays(draftState);
+          queueAudit({
             utente: operatore,
             azione: 'STATO_ANAGRAFICA',
-            dettagli: { catalogo: catType, voce: targetItem },
+            dettagli: { catalogo: catType, voce: structuredClone(targetItem) },
           });
-          return sendJson(res, 200, { ok: true, item: targetItem, state });
+          return {
+            respond: ({ state: committedState }) =>
+              sendJson(res, 200, { ok: true, item: targetItem, state: committedState }),
+          };
         });
       }
 
@@ -2122,41 +2360,43 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-        return await withStoreLock(dataDir, async () => {
-          ensureVolumesAndRowLinks(state, appConfig);
-          const openVol = getActiveOpenVolume(state, type);
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          ensureVolumesAndRowLinks(draftState, appConfig);
+          const openVol = getActiveOpenVolume(draftState, type);
           if (!openVol) {
-            return sendJson(res, 409, {
-              ok: false,
-              code: 'NESSUN_VOLUME_APERTO',
-              error: `Nessun volume aperto per il Registro ${type.toUpperCase()}. Apri un nuovo volume prima di registrare.`,
-            });
+            return abort(
+              sendJson(res, 409, {
+                ok: false,
+                code: 'NESSUN_VOLUME_APERTO',
+                error: `Nessun volume aperto per il Registro ${type.toUpperCase()}. Apri un nuovo volume prima di registrare.`,
+              })
+            );
           }
 
           const volMeta = computeVolumeCoverMeta(openVol, appConfig.registri?.[type]);
-          const volRows = state[listKey].filter((r) => !r.volumeId || r.volumeId === openVol.id);
+          const volRows = draftState[listKey].filter((r) => !r.volumeId || r.volumeId === openVol.id);
           const slotLayout = computeAuthoritativeSlotLayout(volRows, {
             startPageNumber: volMeta.paginaIniziale,
             rowsPerPage: REGISTER_GEOMETRY[type].rowsPerPage,
           });
           if (volRows.length >= volMeta.maxRows || slotLayout.nextAvailableSlot > volMeta.maxRows) {
-            return sendJson(res, 409, {
-              ok: false,
-              code: 'VOLUME_PIENO',
-              error: `Il volume corrente (Registro ${type.toUpperCase()} n° ${openVol.numero}, pag. ${volMeta.daPag}–${volMeta.aPag}) è completo (${volMeta.maxRows} righe). Chiudi il volume e apri il successivo.`,
-              volume: openVol,
-              maxRows: volMeta.maxRows,
-            });
+            return abort(
+              sendJson(res, 409, {
+                ok: false,
+                code: 'VOLUME_PIENO',
+                error: `Il volume corrente (Registro ${type.toUpperCase()} n° ${openVol.numero}, pag. ${volMeta.daPag}–${volMeta.aPag}) è completo (${volMeta.maxRows} righe). Chiudi il volume e apri il successivo.`,
+                volume: openVol,
+                maxRows: volMeta.maxRows,
+              })
+            );
           }
 
-          // Concorrenza multi-postazione (3.5): se due operatori salvano contemporaneamente il progressivo automatico successivo,
-          // riassegna atomicamente il primo progressivo libero dell'anno senza creare duplicati.
           const candidatePayload = { ...payload };
           const targetYear = extractRowYear(candidatePayload);
           const rawCode = String(candidatePayload.partita || '').trim();
           const alreadyUsedInYear =
             rawCode &&
-            state[listKey].some(
+            draftState[listKey].some(
               (r) =>
                 extractRowYear(r) === targetYear &&
                 String(r.partita || '').trim().toLowerCase() === rawCode.toLowerCase()
@@ -2164,25 +2404,27 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           if (!rawCode || (payload._autoPartita === true && alreadyUsedInYear)) {
             candidatePayload.partita = suggestNextPartitaForYear(
               type,
-              state[listKey],
+              draftState[listKey],
               candidatePayload.data
             );
           }
 
-          const valRes = validateAndNormalizeRow(type, candidatePayload, state[listKey], {
-            consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+          const valRes = validateAndNormalizeRow(type, candidatePayload, draftState[listKey], {
+            consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
             confirmedAmbiguous: payload._confirmedAmbiguous || {},
           });
 
           if (!valRes.ok) {
-            return sendJson(res, 422, {
-              ok: false,
-              error: 'Correggi i campi evidenziati prima di salvare.',
-              errors: valRes.errors,
-              warnings: valRes.warnings,
-              ambiguous: valRes.ambiguous,
-              cellPreviews: valRes.cellPreviews,
-            });
+            return abort(
+              sendJson(res, 422, {
+                ok: false,
+                error: 'Correggi i campi evidenziati prima di salvare.',
+                errors: valRes.errors,
+                warnings: valRes.warnings,
+                ambiguous: valRes.ambiguous,
+                cellPreviews: valRes.cellPreviews,
+              })
+            );
           }
 
           if (type === 'cdm' && String(payload._venditaNumDoc ?? '').trim()) {
@@ -2197,28 +2439,32 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               },
               {
                 defaultDate: valRes.normalized.data,
-                consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+                consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
                 confirmedAmbiguousQuantita: payload._confirmedAmbiguous?._venditaQuantita,
               }
             );
             if (!saleVal.ok) {
-              return sendJson(res, 422, {
-                ok: false,
-                error: Object.values(saleVal.errors)[0] || 'Dati vendita diretta non validi.',
-                errors: saleVal.errors,
-                ambiguous: saleVal.ambiguous,
-              });
+              return abort(
+                sendJson(res, 422, {
+                  ok: false,
+                  error: Object.values(saleVal.errors)[0] || 'Dati vendita diretta non validi.',
+                  errors: saleVal.errors,
+                  ambiguous: saleVal.ambiguous,
+                })
+              );
             }
             if (saleVal.sale.quantitaGrams > valRes.normalized.quantitaUscitaGrams) {
               const motivoForzatura = String(payload._motivoForzatura || '').trim();
               if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
-                return sendJson(res, 409, {
-                  ok: false,
-                  code: 'GIACENZA_SUPERATA',
-                  error: `La quantità in vendita diretta (${saleVal.sale.quantita} Kg) supera l'uscita depurata della riga (${valRes.normalized.quantitaUscita} Kg).`,
-                });
+                return abort(
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'GIACENZA_SUPERATA',
+                    error: `La quantità in vendita diretta (${saleVal.sale.quantita} Kg) supera l'uscita depurata della riga (${valRes.normalized.quantitaUscita} Kg).`,
+                  })
+                );
               }
-              await appendAuditEvent(dataDir, {
+              queueAudit({
                 utente: operatore,
                 azione: 'FORZATURA_GIACENZA',
                 registro: 'cdm',
@@ -2244,21 +2490,23 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
           if (type === 'csm') {
             const giacCheck = checkCsmShipmentAgainstGiacenza(
-              state.cdmRows,
-              state.csmRows,
+              draftState.cdmRows,
+              draftState.csmRows,
               valRes.normalized
             );
             if (giacCheck.exceeds) {
               const motivoForzatura = String(payload._motivoForzatura || '').trim();
               if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
-                return sendJson(res, 409, {
-                  ok: false,
-                  code: 'GIACENZA_SUPERATA',
-                  error: giacCheck.message,
-                  giacenzaCheck: giacCheck,
-                });
+                return abort(
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'GIACENZA_SUPERATA',
+                    error: giacCheck.message,
+                    giacenzaCheck: giacCheck,
+                  })
+                );
               }
-              await appendAuditEvent(dataDir, {
+              queueAudit({
                 utente: operatore,
                 azione: 'FORZATURA_GIACENZA',
                 registro: 'csm',
@@ -2269,14 +2517,10 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             }
           }
 
-          // Accodamento automatico alle righe con lo stesso Lotto / Partita (lotto === partita):
-          // se il Lotto/Partita esiste già nel volume corrente, la riga viene accodata subito dopo l'ultima riga con lo stesso numero.
-          // Se quel Lotto/Partita (o righe successive già stampate sul registro ufficiale) risulta già stampato,
-          // richiede conferma esplicita ("Registro già stampato: vuoi stampare comunque?").
           const normTargetPartita = String(valRes.normalized.partita || '').trim().toLowerCase();
           const sameLottoIndices = [];
           let lastPrintedIdxInVol = -1;
-          state[listKey].forEach((r, idx) => {
+          draftState[listKey].forEach((r, idx) => {
             if (!r.volumeId || r.volumeId === openVol.id) {
               if (r.stampata === true) {
                 lastPrintedIdxInVol = idx;
@@ -2294,23 +2538,24 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
           if (sameLottoIndices.length > 0 && !payload._keepExactPosition) {
             const lastSameLottoIdx = sameLottoIndices[sameLottoIndices.length - 1];
-            const anyLottoRowPrinted = sameLottoIndices.some((i) => state[listKey][i]?.stampata === true);
-            const anySubsequentPrinted = state[listKey]
+            const anyLottoRowPrinted = sameLottoIndices.some((i) => draftState[listKey][i]?.stampata === true);
+            const anySubsequentPrinted = draftState[listKey]
               .slice(lastSameLottoIdx + 1)
               .some((r) => (!r.volumeId || r.volumeId === openVol.id) && r.stampata === true);
             alreadyPrintedOnOfficial = anyLottoRowPrinted || anySubsequentPrinted;
 
             if (alreadyPrintedOnOfficial && !payload._confermaAccodaStampato) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'REGISTRO_GIA_STAMPATO',
-                partita: valRes.normalized.partita,
-                anyLottoRowPrinted,
-                anySubsequentPrinted,
-                error: `Registro già stampato su registro ufficiale per il Lotto/Partita "${valRes.normalized.partita}". Vuoi stampare comunque e aggiungere la riga?`,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'REGISTRO_GIA_STAMPATO',
+                  partita: valRes.normalized.partita,
+                  anyLottoRowPrinted,
+                  anySubsequentPrinted,
+                  error: `Registro già stampato su registro ufficiale per il Lotto/Partita "${valRes.normalized.partita}". Vuoi stampare comunque e aggiungere la riga?`,
+                })
+              );
             }
-            // A2: se esistono righe già stampate successive al lotto, non inserire MAI in mezzo ma dopo l'ultima riga stampata del volume
             if (lastPrintedIdxInVol > lastSameLottoIdx) {
               targetInsertIndex = lastPrintedIdxInVol + 1;
               isFuoriSequenza = true;
@@ -2320,7 +2565,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             queuedToExistingLotto = true;
           }
 
-          registerOperatoreInList(state, operatore);
+          registerOperatoreInList(draftState, operatore);
           const nowIso = new Date().toISOString();
           const newRow = {
             id: crypto.randomUUID(),
@@ -2332,7 +2577,6 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             createdAt: nowIso,
             creatoDa: operatore,
           };
-          // Rimuovi chiavi interne temporanee
           delete newRow._insertAfterId;
           delete newRow._insertAtIndex;
           delete newRow._keepExactPosition;
@@ -2358,23 +2602,23 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           }
 
           if (targetInsertIndex !== null) {
-            state[listKey].splice(targetInsertIndex, 0, newRow);
+            draftState[listKey].splice(targetInsertIndex, 0, newRow);
           } else if (payload._insertAfterId) {
-            const idx = state[listKey].findIndex((r) => r.id === payload._insertAfterId);
+            const idx = draftState[listKey].findIndex((r) => r.id === payload._insertAfterId);
             if (idx !== -1) {
               const safeIdx = Math.max(idx + 1, lastPrintedIdxInVol + 1);
               if (safeIdx > idx + 1) isFuoriSequenza = true;
-              state[listKey].splice(safeIdx, 0, newRow);
+              draftState[listKey].splice(safeIdx, 0, newRow);
             } else {
-              state[listKey].push(newRow);
+              draftState[listKey].push(newRow);
             }
           } else if (Number.isInteger(payload._insertAtIndex)) {
-            const desiredIdx = Math.max(0, Math.min(state[listKey].length, payload._insertAtIndex));
+            const desiredIdx = Math.max(0, Math.min(draftState[listKey].length, payload._insertAtIndex));
             const safeIdx = Math.max(desiredIdx, lastPrintedIdxInVol + 1);
             if (safeIdx > desiredIdx) isFuoriSequenza = true;
-            state[listKey].splice(safeIdx, 0, newRow);
+            draftState[listKey].splice(safeIdx, 0, newRow);
           } else {
-            state[listKey].push(newRow);
+            draftState[listKey].push(newRow);
           }
 
           if (isFuoriSequenza) {
@@ -2385,10 +2629,9 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             };
           }
 
-          // Aggiorna automaticamente anagrafiche specie/destinatari/zone/sigle se nuove (2.4)
-          syncCatalogsAndFlatArrays(state);
-          if (newRow.specie && !state.catalogs.specie.some((s) => s.nome.toLowerCase() === newRow.specie.toLowerCase())) {
-            state.catalogs.specie.push({ id: crypto.randomUUID(), nome: newRow.specie, attivo: true });
+          syncCatalogsAndFlatArrays(draftState);
+          if (newRow.specie && !draftState.catalogs.specie.some((s) => s.nome.toLowerCase() === newRow.specie.toLowerCase())) {
+            draftState.catalogs.specie.push({ id: crypto.randomUUID(), nome: newRow.specie, attivo: true });
           }
           const destCandidates = [];
           if (type === 'csm' && newRow.destinatario) destCandidates.push(newRow.destinatario);
@@ -2400,12 +2643,12 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           for (const dRaw of destCandidates) {
             if (
               dRaw &&
-              !state.catalogs.destinatari.some(
+              !draftState.catalogs.destinatari.some(
                 (d) => formatDestinatarioDisplay(d).toLowerCase() === dRaw.toLowerCase()
               )
             ) {
               const dashIdx = dRaw.indexOf(' - ');
-              state.catalogs.destinatari.push({
+              draftState.catalogs.destinatari.push({
                 id: crypto.randomUUID(),
                 nome: dashIdx !== -1 ? dRaw.slice(0, dashIdx).trim() : dRaw,
                 indirizzo: dashIdx !== -1 ? dRaw.slice(dashIdx + 3).trim() : '',
@@ -2416,9 +2659,9 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           if (
             type === 'cdm' &&
             newRow.zonaProduzione &&
-            !state.catalogs.fornitoriZone.some((z) => z.zona.toLowerCase() === newRow.zonaProduzione.toLowerCase())
+            !draftState.catalogs.fornitoriZone.some((z) => z.zona.toLowerCase() === newRow.zonaProduzione.toLowerCase())
           ) {
-            state.catalogs.fornitoriZone.push({
+            draftState.catalogs.fornitoriZone.push({
               id: crypto.randomUUID(),
               fornitore: '',
               zona: newRow.zonaProduzione,
@@ -2428,22 +2671,20 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           }
           for (const sigVal of [newRow.ddrIngressoSigla, newRow.ddrUscitaSigla]) {
             const cleanSig = String(sigVal || '').trim().toUpperCase();
-            if (cleanSig && !state.catalogs.sigleDdr.some((x) => x.sigla.toLowerCase() === cleanSig.toLowerCase())) {
-              state.catalogs.sigleDdr.push({ id: crypto.randomUUID(), sigla: cleanSig, descrizione: '', attivo: true });
+            if (cleanSig && !draftState.catalogs.sigleDdr.some((x) => x.sigla.toLowerCase() === cleanSig.toLowerCase())) {
+              draftState.catalogs.sigleDdr.push({ id: crypto.randomUUID(), sigla: cleanSig, descrizione: '', attivo: true });
             }
           }
-          syncCatalogsAndFlatArrays(state);
+          syncCatalogsAndFlatArrays(draftState);
 
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          queueAudit({
             utente: operatore,
             azione: newRow.rettificaDi ? 'RETTIFICA_RIGA' : 'CREAZIONE_RIGA',
             registro: type,
             idRiga: newRow.id,
             partita: newRow.partita,
             prima: null,
-            dopo: newRow,
+            dopo: structuredClone(newRow),
             dettagli: queuedToExistingLotto
               ? {
                   accodataALottoEsistente: true,
@@ -2454,16 +2695,19 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               : undefined,
           });
 
-          return sendJson(res, 201, {
-            ok: true,
-            row: newRow,
-            queuedToExistingLotto,
-            rows: state[listKey],
-            volumesSummary: buildVolumesSummary(state, appConfig),
-            warnings: valRes.warnings,
-            cellPreviews: valRes.cellPreviews,
-            quadratura: getQuadraturaSnapshot(),
-          });
+          return {
+            respond: ({ state: committedState, appConfig: committedCfg }) =>
+              sendJson(res, 201, {
+                ok: true,
+                row: newRow,
+                queuedToExistingLotto,
+                rows: committedState[listKey],
+                volumesSummary: buildVolumesSummary(committedState, committedCfg),
+                warnings: valRes.warnings,
+                cellPreviews: valRes.cellPreviews,
+                quadratura: getQuadraturaSnapshot(),
+              }),
+          };
         });
       }
 
@@ -2487,37 +2731,41 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           });
         }
 
-        return await withStoreLock(dataDir, async () => {
-          ensureVolumesAndRowLinks(state, appConfig);
-          const idx = state[listKey].findIndex((r) => r.id === id);
-          if (idx === -1) return sendJson(res, 404, { error: 'Riga non trovata' });
-          const existing = state[listKey][idx];
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          ensureVolumesAndRowLinks(draftState, appConfig);
+          const idx = draftState[listKey].findIndex((r) => r.id === id);
+          if (idx === -1) return abort(sendJson(res, 404, { error: 'Riga non trovata' }));
+          const existing = draftState[listKey][idx];
 
-          const rowVol = getVolumeById(state, existing.volumeId);
+          const rowVol = getVolumeById(draftState, existing.volumeId);
           if (rowVol && rowVol.stato !== 'aperto') {
-            return sendJson(res, 409, {
-              code: 'VOLUME_CHIUSO',
-              error: `Impossibile stornare: la riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) di sola lettura.`,
-            });
+            return abort(
+              sendJson(res, 409, {
+                code: 'VOLUME_CHIUSO',
+                error: `Impossibile stornare: la riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) di sola lettura.`,
+              })
+            );
           }
 
           if (
             payload.expectedVersion !== undefined &&
             Number(payload.expectedVersion) !== (existing.rowVersion || 1)
           ) {
-            return sendJson(res, 409, {
-              code: 'CONFLITTO_VERSIONE',
-              error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore. L’elenco verrà ricaricato.`,
-            });
+            return abort(
+              sendJson(res, 409, {
+                code: 'CONFLITTO_VERSIONE',
+                error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore. L’elenco verrà ricaricato.`,
+              })
+            );
           }
 
           if (existing.stato === 'ANNULLATA') {
-            return sendJson(res, 409, { error: 'Questa riga risulta già annullata.' });
+            return abort(sendJson(res, 409, { error: 'Questa riga risulta già annullata.' }));
           }
 
           const prima = structuredClone(existing);
           const nowIso = new Date().toISOString();
-          registerOperatoreInList(state, operatore);
+          registerOperatoreInList(draftState, operatore);
 
           existing.stato = 'ANNULLATA';
           existing.annullataAt = nowIso;
@@ -2532,7 +2780,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               ...(payload.datiRettifica || {}),
               partita:
                 payload.datiRettifica?.partita ||
-                suggestNextPartitaForYear(type, state[listKey], prima.data),
+                suggestNextPartitaForYear(type, draftState[listKey], prima.data),
             };
             delete baseRettifica.id;
             delete baseRettifica.stato;
@@ -2543,17 +2791,17 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             delete baseRettifica.annullataDa;
             delete baseRettifica.annullataMotivo;
 
-            const valRett = validateAndNormalizeRow(type, baseRettifica, state[listKey], {
-              consentiDateFuture: true, // Permette rettifica fedele alla data originaria
+            const valRett = validateAndNormalizeRow(type, baseRettifica, draftState[listKey], {
+              consentiDateFuture: true,
             });
             if (!valRett.ok) {
-              // Ripristina in memoria prima di restituire errore
-              state[listKey][idx] = prima;
-              return sendJson(res, 422, {
-                ok: false,
-                error: 'Dati della riga sostitutiva non validi.',
-                errors: valRett.errors,
-              });
+              return abort(
+                sendJson(res, 422, {
+                  ok: false,
+                  error: 'Dati della riga sostitutiva non validi.',
+                  errors: valRett.errors,
+                })
+              );
             }
 
             const origNote = String(valRett.normalized.note || '').trim();
@@ -2562,26 +2810,27 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               valRett.normalized.note = origNote ? `${linkTag} - ${origNote}` : linkTag;
             }
 
-            const openVolForRett = getActiveOpenVolume(state, type) || rowVol;
+            const openVolForRett = getActiveOpenVolume(draftState, type) || rowVol;
             if (openVolForRett) {
               const rettMeta = computeVolumeCoverMeta(openVolForRett, appConfig.registri?.[type]);
-              const rettVolRows = state[listKey].filter((r) => !r.volumeId || r.volumeId === openVolForRett.id);
+              const rettVolRows = draftState[listKey].filter((r) => !r.volumeId || r.volumeId === openVolForRett.id);
               const rettSlots = computeAuthoritativeSlotLayout(rettVolRows, {
                 startPageNumber: rettMeta.paginaIniziale,
                 rowsPerPage: REGISTER_GEOMETRY[type].rowsPerPage,
               });
               if (rettVolRows.length >= rettMeta.maxRows || rettSlots.nextAvailableSlot > rettMeta.maxRows) {
-                state[listKey][idx] = prima;
-                return sendJson(res, 409, {
-                  ok: false,
-                  code: 'VOLUME_PIENO',
-                  error: `Impossibile creare la riga sostitutiva: il volume corrente è completo (${rettMeta.maxRows} righe).`,
-                });
+                return abort(
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'VOLUME_PIENO',
+                    error: `Impossibile creare la riga sostitutiva: il volume corrente è completo (${rettMeta.maxRows} righe).`,
+                  })
+                );
               }
             }
             let lastPrintedInRettVol = -1;
             const targetRettVolId = openVolForRett ? openVolForRett.id : existing.volumeId;
-            state[listKey].forEach((r, rIdx) => {
+            draftState[listKey].forEach((r, rIdx) => {
               if ((!r.volumeId || r.volumeId === targetRettVolId) && r.stampata === true) {
                 lastPrintedInRettVol = rIdx;
               }
@@ -2605,12 +2854,11 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             delete rettificaRow.stampataAt;
             delete rettificaRow.stampataDa;
             existing.sostituitaDa = rettificaRow.id;
-            state[listKey].splice(rettInsertIdx, 0, rettificaRow);
+            draftState[listKey].splice(rettInsertIdx, 0, rettificaRow);
           }
 
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          syncCatalogsAndFlatArrays(draftState);
+          queueAudit({
             utente: operatore,
             azione: 'ANNULLAMENTO_RIGA',
             registro: type,
@@ -2618,11 +2866,11 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             partita: existing.partita,
             motivo,
             prima,
-            dopo: existing,
+            dopo: structuredClone(existing),
           });
 
           if (rettificaRow) {
-            await appendAuditEvent(dataDir, {
+            queueAudit({
               utente: operatore,
               azione: 'RETTIFICA_RIGA',
               registro: type,
@@ -2630,18 +2878,21 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               partita: rettificaRow.partita,
               motivo: `Sostituzione riga annullata ${prima.partita}`,
               prima: { idRigaAnnullata: existing.id, partitaAnnullata: prima.partita },
-              dopo: rettificaRow,
+              dopo: structuredClone(rettificaRow),
             });
           }
 
-          return sendJson(res, 200, {
-            ok: true,
-            row: existing,
-            rettificaRow,
-            rows: state[listKey],
-            volumesSummary: buildVolumesSummary(state, appConfig),
-            quadratura: getQuadraturaSnapshot(),
-          });
+          return {
+            respond: ({ state: committedState, appConfig: committedCfg }) =>
+              sendJson(res, 200, {
+                ok: true,
+                row: existing,
+                rettificaRow,
+                rows: committedState[listKey],
+                volumesSummary: buildVolumesSummary(committedState, committedCfg),
+                quadratura: getQuadraturaSnapshot(),
+              }),
+          };
         });
       }
 
@@ -2657,65 +2908,71 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           const payload = await readJsonObject(req, { optional: true });
           const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-          return await withStoreLock(dataDir, async () => {
-            ensureVolumesAndRowLinks(state, appConfig);
-            const idx = state[listKey].findIndex((r) => r.id === id);
-            if (idx === -1) return sendJson(res, 404, { error: 'Riga non trovata' });
-            const existing = state[listKey][idx];
+          return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+            ensureVolumesAndRowLinks(draftState, appConfig);
+            const idx = draftState[listKey].findIndex((r) => r.id === id);
+            if (idx === -1) return abort(sendJson(res, 404, { error: 'Riga non trovata' }));
+            const existing = draftState[listKey][idx];
 
-            const rowVol = getVolumeById(state, existing.volumeId);
+            const rowVol = getVolumeById(draftState, existing.volumeId);
             if (rowVol && rowVol.stato !== 'aperto') {
-              return sendJson(res, 409, {
-                code: 'VOLUME_CHIUSO',
-                error: `La riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) ed è di sola lettura.`,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  code: 'VOLUME_CHIUSO',
+                  error: `La riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) ed è di sola lettura.`,
+                })
+              );
             }
 
             if (
               payload.expectedVersion !== undefined &&
               Number(payload.expectedVersion) !== (existing.rowVersion || 1)
             ) {
-              return sendJson(res, 409, {
-                code: 'CONFLITTO_VERSIONE',
-                error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  code: 'CONFLITTO_VERSIONE',
+                  error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
+                })
+              );
             }
 
             if (existing.stampata === true) {
               const forz = evaluateInlineForzatura(req, res, payload);
-              if (forz.responded) return;
+              if (forz.responded) return abort();
               if (!forz.allowed) {
-                return sendJson(res, 409, {
-                  ok: false,
-                  code: 'RIGA_STAMPATA_UFFICIALE',
-                  error:
-                    'Riga già stampata su registro ufficiale: non può essere eliminata o sostituita senza opzione "Forzatura".',
-                });
+                return abort(
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'RIGA_STAMPATA_UFFICIALE',
+                    error:
+                      'Riga già stampata su registro ufficiale: non può essere eliminata o sostituita senza opzione "Forzatura".',
+                  })
+                );
               }
             } else {
-              // A2: vieta eliminazione o sostituzione di righe non stampate quando precedono righe già stampate nel volume
-              const hasPrintedAfter = state[listKey]
+              const hasPrintedAfter = draftState[listKey]
                 .slice(idx + 1)
                 .some((r) => (!r.volumeId || r.volumeId === existing.volumeId) && r.stampata === true);
               if (hasPrintedAfter) {
-                return sendJson(res, 409, {
-                  ok: false,
-                  code: 'ELIMINAZIONE_SPOSTA_RIGHE_STAMPATE',
-                  suggestStorno: true,
-                  error:
-                    'Impossibile eliminare o sostituire questa riga perché nel volume seguono righe già stampate sul registro ufficiale (lo spostamento altererebbe gli slot fisici). Usa invece "🚫 Storna" per annullare la riga mantenendone la posizione.',
-                });
+                return abort(
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'ELIMINAZIONE_SPOSTA_RIGHE_STAMPATE',
+                    suggestStorno: true,
+                    error:
+                      'Impossibile eliminare o sostituire questa riga perché nel volume seguono righe già stampate sul registro ufficiale (lo spostamento altererebbe gli slot fisici). Usa invece "🚫 Storna" per annullare la riga mantenendone la posizione.',
+                  })
+                );
               }
             }
 
             const prima = structuredClone(existing);
-            const prevRowId = idx > 0 ? state[listKey][idx - 1].id : null;
-            state[listKey].splice(idx, 1);
+            const prevRowId = idx > 0 ? draftState[listKey][idx - 1].id : null;
+            draftState[listKey].splice(idx, 1);
 
-            registerOperatoreInList(state, operatore);
-            syncCatalogsAndFlatArrays(state);
-            await saveStore(state, dataDir);
-            await appendAuditEvent(dataDir, {
+            registerOperatoreInList(draftState, operatore);
+            syncCatalogsAndFlatArrays(draftState);
+            queueAudit({
               utente: operatore,
               azione: prima.stampata ? 'ELIMINAZIONE_FORZATA_STAMPATA' : 'ELIMINAZIONE_RIGA',
               registro: type,
@@ -2731,15 +2988,18 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
               dopo: null,
             });
 
-            return sendJson(res, 200, {
-              ok: true,
-              deletedRow: prima,
-              deletedIndex: idx,
-              prevRowId,
-              rows: state[listKey],
-              volumesSummary: buildVolumesSummary(state, appConfig),
-              quadratura: getQuadraturaSnapshot(),
-            });
+            return {
+              respond: ({ state: committedState, appConfig: committedCfg }) =>
+                sendJson(res, 200, {
+                  ok: true,
+                  deletedRow: prima,
+                  deletedIndex: idx,
+                  prevRowId,
+                  rows: committedState[listKey],
+                  volumesSummary: buildVolumesSummary(committedState, committedCfg),
+                  quadratura: getQuadraturaSnapshot(),
+                }),
+            };
           });
         }
 
@@ -2747,84 +3007,96 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           const payload = await readJsonObject(req);
           const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-          return await withStoreLock(dataDir, async () => {
-            ensureVolumesAndRowLinks(state, appConfig);
-            const idx = state[listKey].findIndex((r) => r.id === id);
-            if (idx === -1) return sendJson(res, 404, { error: 'Riga non trovata' });
-            const existing = state[listKey][idx];
+          return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+            ensureVolumesAndRowLinks(draftState, appConfig);
+            const idx = draftState[listKey].findIndex((r) => r.id === id);
+            if (idx === -1) return abort(sendJson(res, 404, { error: 'Riga non trovata' }));
+            const existing = draftState[listKey][idx];
 
-            const rowVol = getVolumeById(state, existing.volumeId);
+            const rowVol = getVolumeById(draftState, existing.volumeId);
             if (rowVol && rowVol.stato !== 'aperto') {
-              return sendJson(res, 409, {
-                code: 'VOLUME_CHIUSO',
-                error: `La riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) ed è di sola lettura.`,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  code: 'VOLUME_CHIUSO',
+                  error: `La riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) ed è di sola lettura.`,
+                })
+              );
             }
 
             if (
               payload.expectedVersion !== undefined &&
               Number(payload.expectedVersion) !== (existing.rowVersion || 1)
             ) {
-              return sendJson(res, 409, {
-                code: 'CONFLITTO_VERSIONE',
-                error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  code: 'CONFLITTO_VERSIONE',
+                  error: `Conflitto di modifica: la riga ${existing.partita} è stata appena aggiornata da un altro operatore (versione attuale ${existing.rowVersion || 1}).`,
+                })
+              );
             }
 
             if (existing.stato === 'ANNULLATA') {
-              return sendJson(res, 409, {
-                error: 'La riga è annullata e non può più essere modificata.',
-              });
+              return abort(
+                sendJson(res, 409, {
+                  error: 'La riga è annullata e non può più essere modificata.',
+                })
+              );
             }
             if (existing.stampata === true) {
               const forz = evaluateInlineForzatura(req, res, payload);
-              if (forz.responded) return;
+              if (forz.responded) return abort();
               if (!forz.allowed) {
-                return sendJson(res, 409, {
-                  ok: false,
-                  code: 'RIGA_STAMPATA_UFFICIALE',
-                  error:
-                    'La riga è già stata stampata su registro ufficiale e non può più essere modificata. Usa l’opzione "Forzatura" per sbloccarla.',
-                });
+                return abort(
+                  sendJson(res, 409, {
+                    ok: false,
+                    code: 'RIGA_STAMPATA_UFFICIALE',
+                    error:
+                      'La riga è già stata stampata su registro ufficiale e non può più essere modificata. Usa l’opzione "Forzatura" per sbloccarla.',
+                  })
+                );
               }
             }
 
             const mergedInput = { ...existing, ...payload };
-            const valRes = validateAndNormalizeRow(type, mergedInput, state[listKey], {
+            const valRes = validateAndNormalizeRow(type, mergedInput, draftState[listKey], {
               excludeRowId: id,
-              consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+              consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
               confirmedAmbiguous: payload._confirmedAmbiguous || {},
             });
 
             if (!valRes.ok) {
-              return sendJson(res, 422, {
-                ok: false,
-                error: 'Valori non validi nella riga modificata.',
-                errors: valRes.errors,
-                warnings: valRes.warnings,
-                ambiguous: valRes.ambiguous,
-                cellPreviews: valRes.cellPreviews,
-              });
+              return abort(
+                sendJson(res, 422, {
+                  ok: false,
+                  error: 'Valori non validi nella riga modificata.',
+                  errors: valRes.errors,
+                  warnings: valRes.warnings,
+                  ambiguous: valRes.ambiguous,
+                  cellPreviews: valRes.cellPreviews,
+                })
+              );
             }
 
             if (type === 'cdm') {
               const cdmGiacCheck = checkCdmRowUpdateAgainstGiacenza(
-                state.cdmRows,
-                state.csmRows,
+                draftState.cdmRows,
+                draftState.csmRows,
                 valRes.normalized,
                 { excludeCdmRowId: id }
               );
               if (cdmGiacCheck.exceeds) {
                 const motivoForzatura = String(payload._motivoForzatura || '').trim();
                 if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
-                  return sendJson(res, 409, {
-                    ok: false,
-                    code: 'GIACENZA_SUPERATA',
-                    error: cdmGiacCheck.message,
-                    giacenzaCheck: cdmGiacCheck,
-                  });
+                  return abort(
+                    sendJson(res, 409, {
+                      ok: false,
+                      code: 'GIACENZA_SUPERATA',
+                      error: cdmGiacCheck.message,
+                      giacenzaCheck: cdmGiacCheck,
+                    })
+                  );
                 }
-                await appendAuditEvent(dataDir, {
+                queueAudit({
                   utente: operatore,
                   azione: 'FORZATURA_GIACENZA',
                   registro: 'cdm',
@@ -2838,22 +3110,24 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
 
             if (type === 'csm') {
               const giacCheck = checkCsmShipmentAgainstGiacenza(
-                state.cdmRows,
-                state.csmRows,
+                draftState.cdmRows,
+                draftState.csmRows,
                 valRes.normalized,
                 { excludeCsmRowId: id }
               );
               if (giacCheck.exceeds) {
                 const motivoForzatura = String(payload._motivoForzatura || '').trim();
                 if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
-                  return sendJson(res, 409, {
-                    ok: false,
-                    code: 'GIACENZA_SUPERATA',
-                    error: giacCheck.message,
-                    giacenzaCheck: giacCheck,
-                  });
+                  return abort(
+                    sendJson(res, 409, {
+                      ok: false,
+                      code: 'GIACENZA_SUPERATA',
+                      error: giacCheck.message,
+                      giacenzaCheck: giacCheck,
+                    })
+                  );
                 }
-                await appendAuditEvent(dataDir, {
+                queueAudit({
                   utente: operatore,
                   azione: 'FORZATURA_GIACENZA',
                   registro: 'csm',
@@ -2866,7 +3140,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             }
 
             const prima = structuredClone(existing);
-            registerOperatoreInList(state, operatore);
+            registerOperatoreInList(draftState, operatore);
 
             const updated = {
               ...existing,
@@ -2893,10 +3167,9 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             delete updated._operatore;
             delete updated.operatore;
 
-            state[listKey][idx] = updated;
-            syncCatalogsAndFlatArrays(state);
-            await saveStore(state, dataDir);
-            await appendAuditEvent(dataDir, {
+            draftState[listKey][idx] = updated;
+            syncCatalogsAndFlatArrays(draftState);
+            queueAudit({
               utente: operatore,
               azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'MODIFICA_RIGA',
               registro: type,
@@ -2909,17 +3182,20 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
                   ).trim()
                 : undefined,
               prima,
-              dopo: updated,
+              dopo: structuredClone(updated),
             });
 
-            return sendJson(res, 200, {
-              ok: true,
-              row: updated,
-              rows: state[listKey],
-              warnings: valRes.warnings,
-              cellPreviews: valRes.cellPreviews,
-              quadratura: getQuadraturaSnapshot(),
-            });
+            return {
+              respond: ({ state: committedState }) =>
+                sendJson(res, 200, {
+                  ok: true,
+                  row: updated,
+                  rows: committedState[listKey],
+                  warnings: valRes.warnings,
+                  cellPreviews: valRes.cellPreviews,
+                  quadratura: getQuadraturaSnapshot(),
+                }),
+            };
           });
         }
       }
@@ -2933,67 +3209,75 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const payload = await readJsonObject(req);
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-        return await withStoreLock(dataDir, async () => {
-          ensureVolumesAndRowLinks(state, appConfig);
-          const idx = state.cdmRows.findIndex((r) => r.id === cdmId);
-          if (idx === -1) return sendJson(res, 404, { error: 'Partita CDM non trovata' });
-          const cdmRow = state.cdmRows[idx];
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          ensureVolumesAndRowLinks(draftState, appConfig);
+          const idx = draftState.cdmRows.findIndex((r) => r.id === cdmId);
+          if (idx === -1) return abort(sendJson(res, 404, { error: 'Partita CDM non trovata' }));
+          const cdmRow = draftState.cdmRows[idx];
 
-          const rowVol = getVolumeById(state, cdmRow.volumeId);
+          const rowVol = getVolumeById(draftState, cdmRow.volumeId);
           if (rowVol && rowVol.stato !== 'aperto') {
-            return sendJson(res, 409, {
-              code: 'VOLUME_CHIUSO',
-              error: `Impossibile registrare scarichi: la riga appartiene a un volume ${rowVol.stato} di sola lettura.`,
-            });
+            return abort(
+              sendJson(res, 409, {
+                code: 'VOLUME_CHIUSO',
+                error: `Impossibile registrare scarichi: la riga appartiene a un volume ${rowVol.stato} di sola lettura.`,
+              })
+            );
           }
           if (cdmRow.stato === 'ANNULLATA') {
-            return sendJson(res, 409, { error: 'Impossibile registrare vendite su una riga CDM annullata.' });
+            return abort(sendJson(res, 409, { error: 'Impossibile registrare vendite su una riga CDM annullata.' }));
           }
 
           if (cdmRow.stampata === true) {
             const forz = evaluateInlineForzatura(req, res, payload);
-            if (forz.responded) return;
+            if (forz.responded) return abort();
             if (!forz.allowed) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'RIGA_STAMPATA_UFFICIALE',
-                error:
-                  'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per aggiornare gli scarichi di vendita diretta.',
-              });
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'RIGA_STAMPATA_UFFICIALE',
+                  error:
+                    'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per aggiornare gli scarichi di vendita diretta.',
+                })
+              );
             }
           }
 
           const saleVal = validateVenditaDirettaPayload(payload, {
             defaultDate: cdmRow.data,
-            consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+            consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
             confirmedAmbiguousQuantita: payload._confirmedAmbiguousQuantita,
           });
           if (!saleVal.ok) {
-            return sendJson(res, 422, {
-              ok: false,
-              error: Object.values(saleVal.errors)[0] || 'Controlla i dati della vendita diretta.',
-              errors: saleVal.errors,
-              ambiguous: saleVal.ambiguous,
-            });
+            return abort(
+              sendJson(res, 422, {
+                ok: false,
+                error: Object.values(saleVal.errors)[0] || 'Controlla i dati della vendita diretta.',
+                errors: saleVal.errors,
+                ambiguous: saleVal.ambiguous,
+              })
+            );
           }
 
           const giacCheck = checkCdmDirectSaleAgainstGiacenza(
-            state.cdmRows,
-            state.csmRows,
+            draftState.cdmRows,
+            draftState.csmRows,
             cdmRow.partita,
             saleVal.sale.quantitaGrams
           );
           if (giacCheck.exceeds) {
             const motivoForzatura = String(payload._motivoForzatura || '').trim();
             if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'GIACENZA_SUPERATA',
-                error: giacCheck.message,
-                giacenzaCheck: giacCheck,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'GIACENZA_SUPERATA',
+                  error: giacCheck.message,
+                  giacenzaCheck: giacCheck,
+                })
+              );
             }
-            await appendAuditEvent(dataDir, {
+            queueAudit({
               utente: operatore,
               azione: 'FORZATURA_GIACENZA',
               registro: 'cdm',
@@ -3018,26 +3302,25 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           cdmRow.updatedAt = new Date().toISOString();
           cdmRow.modificatoDa = operatore;
 
-          registerOperatoreInList(state, operatore);
-          syncCatalogsAndFlatArrays(state);
+          registerOperatoreInList(draftState, operatore);
+          syncCatalogsAndFlatArrays(draftState);
           if (
             newSale.destinatario &&
-            !state.catalogs.destinatari.some(
+            !draftState.catalogs.destinatari.some(
               (d) => formatDestinatarioDisplay(d).toLowerCase() === newSale.destinatario.toLowerCase()
             )
           ) {
             const dashIdx = newSale.destinatario.indexOf(' - ');
-            state.catalogs.destinatari.push({
+            draftState.catalogs.destinatari.push({
               id: crypto.randomUUID(),
               nome: dashIdx !== -1 ? newSale.destinatario.slice(0, dashIdx).trim() : newSale.destinatario,
               indirizzo: dashIdx !== -1 ? newSale.destinatario.slice(dashIdx + 3).trim() : '',
               attivo: true,
             });
-            syncCatalogsAndFlatArrays(state);
+            syncCatalogsAndFlatArrays(draftState);
           }
 
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          queueAudit({
             utente: operatore,
             azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'VENDITA_DIRETTA_CDM',
             registro: 'cdm',
@@ -3045,16 +3328,19 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             partita: cdmRow.partita,
             motivo: `${newSale.tipoDoc === 'FATTURA' ? 'Fattura' : 'DdT'} n° ${newSale.numDoc} (${newSale.quantita} Kg)${newSale.destinatario ? ' -> ' + newSale.destinatario : ''}`,
             prima,
-            dopo: cdmRow,
+            dopo: structuredClone(cdmRow),
           });
 
-          return sendJson(res, 201, {
-            ok: true,
-            sale: newSale,
-            row: cdmRow,
-            rows: state.cdmRows,
-            quadratura: getQuadraturaSnapshot(),
-          });
+          return {
+            respond: ({ state: committedState }) =>
+              sendJson(res, 201, {
+                ok: true,
+                sale: newSale,
+                row: cdmRow,
+                rows: committedState.cdmRows,
+                quadratura: getQuadraturaSnapshot(),
+              }),
+          };
         });
       }
 
@@ -3066,35 +3352,39 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const payload = await readJsonObject(req, { optional: true });
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-        return await withStoreLock(dataDir, async () => {
-          ensureVolumesAndRowLinks(state, appConfig);
-          const cdmRow = state.cdmRows.find((r) => r.id === cdmId);
-          if (!cdmRow) return sendJson(res, 404, { error: 'Partita CDM non trovata' });
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          ensureVolumesAndRowLinks(draftState, appConfig);
+          const cdmRow = draftState.cdmRows.find((r) => r.id === cdmId);
+          if (!cdmRow) return abort(sendJson(res, 404, { error: 'Partita CDM non trovata' }));
 
-          const rowVol = getVolumeById(state, cdmRow.volumeId);
+          const rowVol = getVolumeById(draftState, cdmRow.volumeId);
           if (rowVol && rowVol.stato !== 'aperto') {
-            return sendJson(res, 409, {
-              code: 'VOLUME_CHIUSO',
-              error: `Impossibile rimuovere scarichi: il volume è ${rowVol.stato}.`,
-            });
+            return abort(
+              sendJson(res, 409, {
+                code: 'VOLUME_CHIUSO',
+                error: `Impossibile rimuovere scarichi: il volume è ${rowVol.stato}.`,
+              })
+            );
           }
 
           if (cdmRow.stampata === true) {
             const forz = evaluateInlineForzatura(req, res, payload);
-            if (forz.responded) return;
+            if (forz.responded) return abort();
             if (!forz.allowed) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'RIGA_STAMPATA_UFFICIALE',
-                error:
-                  'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per rimuovere uno scarico.',
-              });
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'RIGA_STAMPATA_UFFICIALE',
+                  error:
+                    'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per rimuovere uno scarico.',
+                })
+              );
             }
           }
 
           if (!Array.isArray(cdmRow.venditeDirette)) cdmRow.venditeDirette = [];
           const sIdx = cdmRow.venditeDirette.findIndex((v) => v.id === saleId);
-          if (sIdx === -1) return sendJson(res, 404, { error: 'Scarico vendita diretta non trovato' });
+          if (sIdx === -1) return abort(sendJson(res, 404, { error: 'Scarico vendita diretta non trovato' }));
 
           const prima = structuredClone(cdmRow);
           const [removedSale] = cdmRow.venditeDirette.splice(sIdx, 1);
@@ -3103,8 +3393,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           cdmRow.updatedAt = new Date().toISOString();
           cdmRow.modificatoDa = operatore;
 
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          queueAudit({
             utente: operatore,
             azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'RIMOZIONE_VENDITA_DIRETTA_CDM',
             registro: 'cdm',
@@ -3112,16 +3401,19 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             partita: cdmRow.partita,
             motivo: `Rimosso scarico ${removedSale.tipoDoc} ${removedSale.numDoc} (${removedSale.quantita} Kg)`,
             prima,
-            dopo: cdmRow,
+            dopo: structuredClone(cdmRow),
           });
 
-          return sendJson(res, 200, {
-            ok: true,
-            removedSale,
-            row: cdmRow,
-            rows: state.cdmRows,
-            quadratura: getQuadraturaSnapshot(),
-          });
+          return {
+            respond: ({ state: committedState }) =>
+              sendJson(res, 200, {
+                ok: true,
+                removedSale,
+                row: cdmRow,
+                rows: committedState.cdmRows,
+                quadratura: getQuadraturaSnapshot(),
+              }),
+          };
         });
       }
 
@@ -3134,57 +3426,66 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
         const payload = await readJsonObject(req, { optional: true });
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
-        return await withStoreLock(dataDir, async () => {
-          ensureVolumesAndRowLinks(state, appConfig);
-          const openCsmVol = getActiveOpenVolume(state, 'csm');
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          ensureVolumesAndRowLinks(draftState, appConfig);
+          const openCsmVol = getActiveOpenVolume(draftState, 'csm');
           if (!openCsmVol) {
-            return sendJson(res, 409, {
-              code: 'NESSUN_VOLUME_APERTO',
-              error: 'Nessun volume aperto per il Registro CSM. Apri un nuovo volume CSM prima di trasferire.',
-            });
+            return abort(
+              sendJson(res, 409, {
+                code: 'NESSUN_VOLUME_APERTO',
+                error: 'Nessun volume aperto per il Registro CSM. Apri un nuovo volume CSM prima di trasferire.',
+              })
+            );
           }
           const csmMeta = computeVolumeCoverMeta(openCsmVol, appConfig.registri?.csm);
-          const csmVolRows = state.csmRows.filter((r) => !r.volumeId || r.volumeId === openCsmVol.id);
+          const csmVolRows = draftState.csmRows.filter((r) => !r.volumeId || r.volumeId === openCsmVol.id);
           const csmSlots = computeAuthoritativeSlotLayout(csmVolRows, {
             startPageNumber: csmMeta.paginaIniziale,
             rowsPerPage: REGISTER_GEOMETRY.csm.rowsPerPage,
           });
           if (csmVolRows.length >= csmMeta.maxRows || csmSlots.nextAvailableSlot > csmMeta.maxRows) {
-            return sendJson(res, 409, {
-              code: 'VOLUME_PIENO',
-              error: `Il volume CSM corrente (n° ${openCsmVol.numero}) è completo (${csmMeta.maxRows} righe). Chiudi il volume CSM e apri il successivo.`,
-            });
+            return abort(
+              sendJson(res, 409, {
+                code: 'VOLUME_PIENO',
+                error: `Il volume CSM corrente (n° ${openCsmVol.numero}) è completo (${csmMeta.maxRows} righe). Chiudi il volume CSM e apri il successivo.`,
+              })
+            );
           }
-          const cdmRow = state.cdmRows.find((r) => r.id === cdmId);
-          if (!cdmRow) return sendJson(res, 404, { error: 'Partita CDM non trovata' });
+          const cdmRow = draftState.cdmRows.find((r) => r.id === cdmId);
+          if (!cdmRow) return abort(sendJson(res, 404, { error: 'Partita CDM non trovata' }));
           if (cdmRow.stato === 'ANNULLATA') {
-            return sendJson(res, 409, {
-              error: 'Impossibile trasferire al CSM una partita CDM annullata.',
-            });
+            return abort(
+              sendJson(res, 409, {
+                error: 'Impossibile trasferire al CSM una partita CDM annullata.',
+              })
+            );
           }
 
-          const quad = getQuadraturaSnapshot();
+          const sogliaSnap = draftState.settings?.quadratura?.sogliaGiorniGiacenza ?? 5;
+          const quad = computeQuadratura(draftState.cdmRows, draftState.csmRows, { sogliaGiorni: sogliaSnap });
           const cdmQuad = quad.giacenzaByCdmId[cdmId];
           const dispGrams = cdmQuad ? cdmQuad.giacenzaGrams : (cdmRow.quantitaUscitaGrams || 0);
 
           if (!payload.quantitaIngresso && dispGrams <= 0 && !payload._forzaGiacenza) {
-            return sendJson(res, 409, {
-              ok: false,
-              code: 'GIACENZA_SUPERATA',
-              error: `La partita CDM ${cdmRow.partita} non ha giacenza residua disponibile (${formatGramsToIt(dispGrams)} Kg).`,
-              giacenzaCheck: {
-                exceeds: true,
-                partitaCdm: cdmRow.partita,
-                disponibilePrimaGrams: dispGrams,
-                candidateGrams: cdmRow.quantitaUscitaGrams || 0,
-                eccedenzaGrams: Math.abs(dispGrams - (cdmRow.quantitaUscitaGrams || 0)),
-              },
-            });
+            return abort(
+              sendJson(res, 409, {
+                ok: false,
+                code: 'GIACENZA_SUPERATA',
+                error: `La partita CDM ${cdmRow.partita} non ha giacenza residua disponibile (${formatGramsToIt(dispGrams)} Kg).`,
+                giacenzaCheck: {
+                  exceeds: true,
+                  partitaCdm: cdmRow.partita,
+                  disponibilePrimaGrams: dispGrams,
+                  candidateGrams: cdmRow.quantitaUscitaGrams || 0,
+                  eccedenzaGrams: Math.abs(dispGrams - (cdmRow.quantitaUscitaGrams || 0)),
+                },
+              })
+            );
           }
 
           const targetDate = payload.data || cdmRow.data || new Date().toISOString().slice(0, 10);
           const suggestedPartita =
-            payload.partita || suggestNextPartitaForYear('csm', state.csmRows, targetDate);
+            payload.partita || suggestNextPartitaForYear('csm', draftState.csmRows, targetDate);
           const qtyStr =
             payload.quantitaIngresso ||
             (dispGrams > 0 ? formatGramsToIt(dispGrams) : cdmRow.quantitaUscita || cdmRow.quantitaIngresso);
@@ -3208,33 +3509,37 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             note: payload.note || (cdmRow.note ? `Da CDM part. ${cdmRow.partita}` : ''),
           };
 
-          const valRes = validateAndNormalizeRow('csm', rawCsm, state.csmRows, {
-            consentiDateFuture: Boolean(state.settings?.general?.consentiDateFuture),
+          const valRes = validateAndNormalizeRow('csm', rawCsm, draftState.csmRows, {
+            consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
           });
           if (!valRes.ok) {
-            return sendJson(res, 422, {
-              ok: false,
-              error: 'Impossibile completare il trasferimento al CSM.',
-              errors: valRes.errors,
-            });
+            return abort(
+              sendJson(res, 422, {
+                ok: false,
+                error: 'Impossibile completare il trasferimento al CSM.',
+                errors: valRes.errors,
+              })
+            );
           }
 
           const giacCheck = checkCsmShipmentAgainstGiacenza(
-            state.cdmRows,
-            state.csmRows,
+            draftState.cdmRows,
+            draftState.csmRows,
             valRes.normalized
           );
           if (giacCheck.exceeds) {
             const motivoForzatura = String(payload._motivoForzatura || '').trim();
             if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'GIACENZA_SUPERATA',
-                error: giacCheck.message,
-                giacenzaCheck: giacCheck,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'GIACENZA_SUPERATA',
+                  error: giacCheck.message,
+                  giacenzaCheck: giacCheck,
+                })
+              );
             }
-            await appendAuditEvent(dataDir, {
+            queueAudit({
               utente: operatore,
               azione: 'FORZATURA_GIACENZA',
               registro: 'csm',
@@ -3244,7 +3549,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             });
           }
 
-          registerOperatoreInList(state, operatore);
+          registerOperatoreInList(draftState, operatore);
           const csmRow = {
             id: crypto.randomUUID(),
             ...valRes.normalized,
@@ -3256,34 +3561,34 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             creatoDa: operatore,
           };
 
-          // Se la riga CDM non era ancora stampata su registro ufficiale e "Al CSM n°" era vuoto,
-          // valorizza automaticamente "IT 41" per attestare il passaggio CDM -> CSM
           if (!cdmRow.stampata && !String(cdmRow.alCsmNum || '').trim()) {
             cdmRow.alCsmNum = 'IT 41';
             cdmRow.rowVersion = (cdmRow.rowVersion || 1) + 1;
           }
 
-          state.csmRows.push(csmRow);
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          draftState.csmRows.push(csmRow);
+          syncCatalogsAndFlatArrays(draftState);
+          queueAudit({
             utente: operatore,
             azione: 'TRASFERIMENTO_CSM',
             registro: 'csm',
             idRiga: csmRow.id,
             partita: csmRow.partita,
             prima: { cdmId: cdmRow.id, partitaCdm: cdmRow.partita },
-            dopo: csmRow,
+            dopo: structuredClone(csmRow),
           });
 
-          return sendJson(res, 201, {
-            ok: true,
-            csmRow,
-            cdmRows: state.cdmRows,
-            csmRows: state.csmRows,
-            warnings: valRes.warnings,
-            quadratura: getQuadraturaSnapshot(),
-          });
+          return {
+            respond: ({ state: committedState }) =>
+              sendJson(res, 201, {
+                ok: true,
+                csmRow,
+                cdmRows: committedState.cdmRows,
+                csmRows: committedState.csmRows,
+                warnings: valRes.warnings,
+                quadratura: getQuadraturaSnapshot(),
+              }),
+          };
         });
       }
 
@@ -3329,19 +3634,25 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           return sendJson(res, 400, { error: 'Nessuna riga selezionata da marcare come stampata.' });
         }
 
-        return await withStoreLock(dataDir, async () => {
-          const targetVol = resolveTargetVolume(type, payload.volumeId || '');
+        return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
+          const targetVol =
+            payload.volumeId === 'all'
+              ? null
+              : payload.volumeId
+                ? getVolumeById(draftState, payload.volumeId)
+                : getActiveOpenVolume(draftState, type) ||
+                  (draftState.volumes || []).filter((v) => v.tipo === type).slice(-1)[0] ||
+                  null;
           const volRows = targetVol
-            ? state[listKey].filter((r) => !r.volumeId || r.volumeId === targetVol.id)
-            : state[listKey];
+            ? draftState[listKey].filter((r) => !r.volumeId || r.volumeId === targetVol.id)
+            : draftState[listKey];
           const targetSet = new Set(rowIds);
           const startPageNumber = targetVol
             ? Number(targetVol.paginaIniziale) || 1
-            : Number(state.settings?.[type]?.startPageNumber) || 1;
+            : Number(draftState.settings?.[type]?.startPageNumber) || 1;
           const maxPageNumber = targetVol ? Number(targetVol.paginaFinale) || Infinity : Infinity;
           const rowsPerPage = REGISTER_GEOMETRY[type].rowsPerPage;
 
-          // A2: calcola gli slot autoritativi e verifica l'invariante di univocità (volume, pagina, riga)
           const inv = verifySlotInvariant(volRows, {
             startPageNumber,
             rowsPerPage,
@@ -3349,32 +3660,35 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           });
           if (!inv.ok) {
             const c = inv.conflicts[0];
-            return sendJson(res, 409, {
-              ok: false,
-              code: 'CONFLITTO_SLOT_STAMPA',
-              error: `Conflitto slot sul registro ufficiale: Pag. ${c.paginaRegistro}, Riga ${c.rigaFoglio} risulta assegnata a più righe.`,
-            });
+            return abort(
+              sendJson(res, 409, {
+                ok: false,
+                code: 'CONFLITTO_SLOT_STAMPA',
+                error: `Conflitto slot sul registro ufficiale: Pag. ${c.paginaRegistro}, Riga ${c.rigaFoglio} risulta assegnata a più righe.`,
+              })
+            );
           }
 
           for (const row of volRows) {
             if (!targetSet.has(row.id) || row.stampata === true) continue;
             const slot = inv.layout.byRowId.get(row.id);
             if (slot && slot.paginaRegistro > maxPageNumber) {
-              return sendJson(res, 409, {
-                ok: false,
-                code: 'VOLUME_PIENO',
-                error: `La riga "${row.partita}" cade su Pag. ${slot.paginaRegistro}, oltre la pagina finale (${maxPageNumber}) del volume corrente.`,
-              });
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'VOLUME_PIENO',
+                  error: `La riga "${row.partita}" cade su Pag. ${slot.paginaRegistro}, oltre la pagina finale (${maxPageNumber}) del volume corrente.`,
+                })
+              );
             }
           }
 
           const nowIso = new Date().toISOString();
           const markedRows = [];
 
-          registerOperatoreInList(state, operatore);
+          registerOperatoreInList(draftState, operatore);
           for (const row of volRows) {
             if (!targetSet.has(row.id)) continue;
-            // Se la riga era già stampata con coordinate autoritative, non sovrascriverle mai
             if (
               row.stampata === true &&
               Number.isInteger(row.stampataPagina) &&
@@ -3400,9 +3714,8 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             });
           }
 
-          syncCatalogsAndFlatArrays(state);
-          await saveStore(state, dataDir);
-          await appendAuditEvent(dataDir, {
+          syncCatalogsAndFlatArrays(draftState);
+          queueAudit({
             utente: operatore,
             azione: 'CONFERMA_STAMPA',
             registro: type,
@@ -3413,12 +3726,15 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
             },
           });
 
-          return sendJson(res, 200, {
-            ok: true,
-            markedCount: markedRows.length,
-            markedRows,
-            rows: state[listKey],
-          });
+          return {
+            respond: ({ state: committedState }) =>
+              sendJson(res, 200, {
+                ok: true,
+                markedCount: markedRows.length,
+                markedRows,
+                rows: committedState[listKey],
+              }),
+          };
         });
       }
 
@@ -3445,7 +3761,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
           .filter((r) => targetSet.has(r.id))
           .map((r) => r.partita);
 
-        await appendAuditEvent(dataDir, {
+        await recordAuditEvents({
           utente: operatore,
           azione: 'RISTAMPA_RIGA',
           registro: type,
@@ -3796,6 +4112,7 @@ export function createAppServer({ dataDir = DEFAULT_DATA_DIR, isHttps = false } 
     getConfig() {
       return appConfig;
     },
+    stopBackgroundTimers,
   };
 }
 
@@ -3919,6 +4236,11 @@ export async function startServer({
   dataDir = DEFAULT_DATA_DIR,
   bindHost = null,
   quiet = false,
+  storeSaver = saveStore,
+  configSaver = saveConfig,
+  usersSaver = saveUsers,
+  auditAppender = appendAuditEvent,
+  auditRetryMs = 2000,
 } = {}) {
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -3976,7 +4298,15 @@ export async function startServer({
         fs.existsSync(diskConfig.rete.https.keyPath)
     );
 
-    const app = createAppServer({ dataDir, isHttps: useHttps });
+    const app = createAppServer({
+      dataDir,
+      isHttps: useHttps,
+      storeSaver,
+      configSaver,
+      usersSaver,
+      auditAppender,
+      auditRetryMs,
+    });
     const server = useHttps
       ? applyServerTimeouts(
           https.createServer(
@@ -4052,6 +4382,7 @@ export async function startServer({
       });
 
     server.on('close', () => {
+      app.stopBackgroundTimers();
       instanceLock.releaseSync();
       try {
         if (fs.existsSync(portFile)) fs.unlinkSync(portFile);
