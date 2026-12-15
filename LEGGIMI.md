@@ -75,13 +75,13 @@ Per impostazione predefinita il programma è **isolato in locale (`127.0.0.1`)**
      - **Operatore CDM (`operatore_cdm`):** inserimento, modifica, storno e stampa su CDM; consultazione CSM e Quadratura.
      - **Operatore CSM (`operatore_csm`):** inserimento, trasferimento da CDM, modifica, storno e stampa su CSM; consultazione CDM e Quadratura.
      - **Sola Lettura (`sola_lettura`):** consultazione registri, storia partite, statistiche ed export PDF/CSV.
-3. **Attivazione dell'accesso LAN:**
-   - Nella stessa scheda **⚙️ Impostazioni** → **🔒 Rete LAN e Autenticazione**, spunta **"Esponi server sulla rete LAN aziendale"** (l'autenticazione diventa automaticamente obbligatoria), verifica la porta (`3456`) e clicca **💾 Salva Opzioni Rete in config.json**.
-   - *(Opzionale HTTPS locale)*: per cifrare il traffico su Wi-Fi/VPN tra sedi, inserisci in `data/config.json` (`rete.https.abilitato: true`, `certPath`, `keyPath`) il certificato TLS locale del PC server.
+3. **Attivazione dell'accesso LAN (HTTPS obbligatorio):**
+   - Nella stessa scheda **⚙️ Impostazioni** → **🔒 Rete LAN e Autenticazione**, spunta **"Esponi server sulla rete LAN aziendale"** (l'autenticazione diventa automaticamente obbligatoria), abilita **HTTPS / TLS** indicando i percorsi validi del certificato (`.crt`/`.pem`) e della chiave privata (`.key`), verifica la porta (`3456`) e clicca **💾 Salva Opzioni Rete in config.json**.
+   - Il server **rifiuta l'avvio senza downgrade a HTTP** se in modalità LAN manca HTTPS o se il certificato/chiave sono assenti o non validi. In HTTPS sono attivi `Strict-Transport-Security` e il cookie protetto `__Host-clam_sid` (`Secure; HttpOnly; SameSite=Strict; Path=/`). *(L'eccezione esplicita `rete.consentiHttpInChiaro: true` in `data/config.json` è **fortemente sconsigliata** perché espone credenziali in chiaro sulla rete locale; se attivata, mostra un banner permanente di allerta e registra `AVVIO_HTTP_IN_CHIARO_LAN` nell'audit).*
    - Consenti nel **Windows Defender Firewall** del PC server il traffico TCP in ingresso sulla porta `3456` solo per il profilo **Rete Privata / Aziendale**.
    - Chiudi e riavvia `AVVIA_REGISTRO_CLAM.bat` sul PC server.
 4. **Accesso dalle altre postazioni e Stampante per Postazione:**
-   - Sugli altri PC della rete apri il browser (Edge/Chrome) all'indirizzo `http://NOME-PC-SERVER:3456` (o IP statico LAN del server, es. `http://192.168.1.50:3456`) ed effettua il login.
+   - Sugli altri PC della rete apri il browser (Edge/Chrome) all'indirizzo `https://NOME-PC-SERVER:3456` (o IP statico LAN del server, es. `https://192.168.1.50:3456`) ed effettua il login.
    - Su ciascun PC apri **⚙️ Impostazioni** → **🖥️ Questa Postazione** (oppure il menu profilo sopra l'anteprima PDF) e seleziona il **profilo di calibrazione della stampante collegata a quel PC**: la scelta resta memorizzata localmente sulla singola postazione senza interferire con le stampanti degli altri uffici.
    - **Gestione automatica della concorrenza:** se due operatori registrano nello stesso istante la partita successiva, il server assegna atomicamente due numeri consecutivi senza duplicati; se due operatori modificano contemporaneamente la stessa riga, il controllo di versione (`rowVersion`) blocca la sovrascrittura silenziosa con un avviso italiano aggiornando i dati a schermo.
 

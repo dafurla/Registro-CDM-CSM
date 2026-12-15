@@ -167,12 +167,16 @@ export function parseCookieHeader(cookieHeader = '') {
 /**
  * Gestore in memoria delle sessioni autenticate e del rate-limit anti-forza bruta sui tentativi di login.
  */
+export const HTTP_SESSION_COOKIE_NAME = 'clam_sid';
+export const HTTPS_SESSION_COOKIE_NAME = '__Host-clam_sid';
+
 export function createAuthSessionManager({
   maxFailedAttempts = 5,
   windowMs = 5 * 60 * 1000,
   lockoutMs = 60 * 1000,
   maxSessions = 1000,
   maxTrackedIps = 5000,
+  isHttps = false,
 } = {}) {
   const sessions = new Map(); // token -> { userId, createdAtMs, expiresAtMs }
   const failedByIp = new Map(); // ip -> { count, firstFailMs, lockedUntilMs }
@@ -208,7 +212,8 @@ export function createAuthSessionManager({
       return authHdr.slice(7).trim();
     }
     const cookies = parseCookieHeader(req.headers['cookie']);
-    return cookies.clam_sid || '';
+    const cookieName = isHttps ? HTTPS_SESSION_COOKIE_NAME : HTTP_SESSION_COOKIE_NAME;
+    return cookies[cookieName] || '';
   }
 
   function createSession(userId, durationHours = 12) {

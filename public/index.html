@@ -90,6 +90,12 @@
     </div>
   </header>
 
+  <div id="lanCleartextBanner" class="system-alert error hidden" role="alert">
+    <div class="system-alert-text">
+      🚨 <strong>ATTENZIONE SICUREZZA RETE LAN:</strong> il server è attivo in modalità LAN su <strong>HTTP in chiaro non cifrato</strong> (eccezione sconsigliata <code>rete.consentiHttpInChiaro</code>). Password e sessioni viaggiano senza protezione TLS: configura al più presto un certificato HTTPS in Impostazioni → Rete LAN.
+    </div>
+  </div>
+
   <div id="systemAlertBanner" class="system-alert hidden" role="alert">
     <div class="system-alert-text" id="systemAlertText"></div>
     <button type="button" class="btn btn-sm btn-outline" id="btnAckSystemAlert">Ho preso visione</button>
@@ -496,6 +502,22 @@
                   <div class="field-group">
                     <label>Durata Sessione (ore)</label>
                     <input type="number" id="cfgReteOreSessione" min="1" max="168" />
+                  </div>
+                </div>
+                <div style="margin:8px 0;padding:8px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:6px;">
+                  <label class="checkbox-inline" style="margin-bottom:6px;display:flex;">
+                    <input type="checkbox" id="cfgHttpsAbilitato" />
+                    <span><strong>Abilita HTTPS / TLS</strong> (obbligatorio per modalità LAN multi-postazione)</span>
+                  </label>
+                  <div class="setting-row" style="grid-template-columns:1fr 1fr;">
+                    <div class="field-group">
+                      <label>Percorso Certificato TLS (<code>.crt</code> / <code>.pem</code>)</label>
+                      <input type="text" id="cfgHttpsCertPath" placeholder="Es. data/tls/server.crt" />
+                    </div>
+                    <div class="field-group">
+                      <label>Percorso Chiave Privata TLS (<code>.key</code>)</label>
+                      <input type="text" id="cfgHttpsKeyPath" placeholder="Es. data/tls/server.key" />
+                    </div>
                   </div>
                 </div>
                 <button type="button" class="btn btn-sm btn-primary" id="btnSaveNetworkConfig">💾 Salva Opzioni Rete in config.json</button>

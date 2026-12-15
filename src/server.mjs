@@ -1,5 +1,6 @@
 import http from 'http';
 import https from 'https';
+import tls from 'tls';
 import net from 'net';
 import os from 'os';
 import fs from 'fs';
@@ -68,6 +69,8 @@ import {
 import {
   ROLE_LABELS_IT,
   MAX_PASSWORD_LENGTH,
+  HTTP_SESSION_COOKIE_NAME,
+  HTTPS_SESSION_COOKIE_NAME,
   loadUsersSync,
   saveUsers,
   sanitizeUser,
@@ -146,9 +149,12 @@ const PAGE_CONTENT_SECURITY_POLICY = [
   "frame-ancestors 'self'",
 ].join('; ');
 
-function applySecurityHeaders(res) {
+function applySecurityHeaders(res, isHttps = false) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     res.setHeader(name, value);
+  }
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
 }
 
@@ -1085,6 +1091,7 @@ function isLoopbackAddress(addr) {
 export function createAppServer({
   dataDir = DEFAULT_DATA_DIR,
   isHttps = false,
+  insecureHttpLan = false,
   storeSaver = saveStore,
   configSaver = saveConfig,
   usersSaver = saveUsers,
@@ -1096,7 +1103,7 @@ export function createAppServer({
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
   let forzaturaUnlockRecord = loadForzaturaConfigSync(dataDir);
-  const authSessions = createAuthSessionManager();
+  const authSessions = createAuthSessionManager({ isHttps });
   const forzaturaLimiter = createForzaturaRateLimiter({
     clockFn: forzaturaClockFn,
     ...(Array.isArray(forzaturaBackoffMs) ? { backoffScheduleMs: forzaturaBackoffMs } : {}),
@@ -1381,8 +1388,9 @@ export function createAppServer({
   };
 
   const buildSessionCookie = (token, maxAgeSeconds) => {
+    const cookieName = isHttps ? HTTPS_SESSION_COOKIE_NAME : HTTP_SESSION_COOKIE_NAME;
     const parts = [
-      `clam_sid=${token}`,
+      `${cookieName}=${token}`,
       'HttpOnly',
       'SameSite=Strict',
       'Path=/',
@@ -1685,7 +1693,7 @@ export function createAppServer({
   };
 
   const requestHandler = async (req, res) => {
-    applySecurityHeaders(res);
+    applySecurityHeaders(res, isHttps);
     try {
       if (typeof req.url !== 'string' || req.url.length > MAX_URL_LENGTH) {
         return sendJson(res, 400, { ok: false, error: 'URL della richiesta troppo lungo o non valido.' });
@@ -1726,6 +1734,8 @@ export function createAppServer({
           ok: true,
           authEnabled: isAuthEnabled(),
           lanEnabled: Boolean(appConfig.rete?.abilitaLan),
+          isHttps,
+          insecureHttpLan: Boolean(insecureHttpLan),
           needsBootstrap: isAuthEnabled() && users.length === 0,
           hasAdminUser: users.some((u) => u.ruolo === 'admin' && u.attivo !== false),
           user: sanitizeUser(authUser),
@@ -2420,6 +2430,8 @@ export function createAppServer({
           volumesSummary: buildVolumesSummary(state, appConfig),
           currentUser: sanitizeUser(getAuthenticatedUser(req)),
           authEnabled: isAuthEnabled(),
+          isHttps,
+          insecureHttpLan: Boolean(insecureHttpLan),
           forzaturaConfigured: Boolean(forzaturaUnlockRecord),
           systemAlert,
           readOnlyCorrupt,
@@ -4951,17 +4963,76 @@ export async function startServer({
       }
     }
 
-    const useHttps = Boolean(
-      diskConfig.rete?.https?.abilitato &&
-        diskConfig.rete.https.certPath &&
-        diskConfig.rete.https.keyPath &&
-        fs.existsSync(diskConfig.rete.https.certPath) &&
-        fs.existsSync(diskConfig.rete.https.keyPath)
+    const failStartupWithError = (msg, code = 'ESTARTUP_SECURITY') => {
+      try {
+        fs.writeFileSync(errFile, msg, 'utf8');
+      } catch {}
+      const startupErr = new Error(msg);
+      startupErr.code = code;
+      throw startupErr;
+    };
+
+    const httpsCfg = diskConfig.rete?.https || {};
+    const httpsRequested = Boolean(httpsCfg.abilitato);
+    let tlsCredentials = null;
+    if (httpsRequested) {
+      const certPath = String(httpsCfg.certPath || '').trim();
+      const keyPath = String(httpsCfg.keyPath || '').trim();
+      if (!certPath || !keyPath) {
+        failStartupWithError(
+          'Avvio HTTPS bloccato: HTTPS risulta abilitato in data/config.json ma certPath o keyPath sono vuoti. Nessun downgrade a HTTP consentito.',
+          'EHTTPS_CONFIG'
+        );
+      }
+      if (!fs.existsSync(certPath) || !fs.existsSync(keyPath)) {
+        failStartupWithError(
+          `Avvio HTTPS bloccato: file certificato o chiave privata TLS non trovati (${certPath} / ${keyPath}). Nessun downgrade a HTTP consentito.`,
+          'EHTTPS_MISSING_FILES'
+        );
+      }
+      try {
+        const cert = fs.readFileSync(certPath);
+        const key = fs.readFileSync(keyPath);
+        tls.createSecureContext({ cert, key });
+        new crypto.X509Certificate(cert);
+        crypto.createPrivateKey(key);
+        tlsCredentials = { cert, key };
+      } catch (tlsErr) {
+        failStartupWithError(
+          `Avvio HTTPS bloccato: certificato o chiave privata TLS non validi o illeggibili (${tlsErr.message}). Nessun downgrade a HTTP consentito.`,
+          'EHTTPS_INVALID_TLS'
+        );
+      }
+    }
+
+    const useHttps = Boolean(httpsRequested && tlsCredentials);
+    const isBindLoopback = isLoopbackAddress(host) || String(host).trim().toLowerCase() === 'localhost';
+    const requiresHttpsForNetwork = Boolean(
+      diskConfig.rete?.abilitaLan || (diskConfig.rete?.richiediAutenticazione && !isBindLoopback)
     );
+    let insecureHttpLan = false;
+
+    if (requiresHttpsForNetwork && !useHttps) {
+      if (diskConfig.rete?.consentiHttpInChiaro !== true) {
+        failStartupWithError(
+          `Avvio bloccato: in modalità LAN o con autenticazione su interfaccia non locale (${host}) è obbligatorio abilitare HTTPS con certificato e chiave validi in data/config.json per proteggere credenziali e sessioni.`,
+          'EHTTPS_REQUIRED'
+        );
+      }
+      insecureHttpLan = true;
+      await auditAppender(dataDir, {
+        utente: 'Sistema',
+        azione: 'AVVIO_HTTP_IN_CHIARO_LAN',
+        motivo:
+          'Avvio server in modalità LAN senza cifratura HTTPS per eccezione esplicita rete.consentiHttpInChiaro=true (fortemente sconsigliata)',
+        dettagli: { host, abilitaLan: Boolean(diskConfig.rete?.abilitaLan) },
+      });
+    }
 
     const app = createAppServer({
       dataDir,
       isHttps: useHttps,
+      insecureHttpLan,
       storeSaver,
       configSaver,
       usersSaver,
@@ -4971,15 +5042,7 @@ export async function startServer({
       ...(forzaturaBackoffMs ? { forzaturaBackoffMs } : {}),
     });
     const server = useHttps
-      ? applyServerTimeouts(
-          https.createServer(
-            {
-              cert: fs.readFileSync(diskConfig.rete.https.certPath),
-              key: fs.readFileSync(diskConfig.rete.https.keyPath),
-            },
-            app.requestHandler
-          )
-        )
+      ? applyServerTimeouts(https.createServer(tlsCredentials, app.requestHandler))
       : app.server;
     const proto = useHttps ? 'https' : 'http';
 

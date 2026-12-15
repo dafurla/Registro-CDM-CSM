@@ -73,6 +73,7 @@ export function createDefaultConfig() {
       lanBindHost: '0.0.0.0',
       portaPreferita: 3456,
       richiediAutenticazione: false,
+      consentiHttpInChiaro: false,
       sessioneDurataOre: 12,
       https: {
         abilitato: false,
@@ -208,9 +209,13 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     ...(input?.rete?.https || {}),
   };
   const abilitaLan = Boolean(srcRete.abilitaLan);
+  const consentiHttpInChiaro = Boolean(srcRete.consentiHttpInChiaro);
   const lanBindHost = String(srcRete.lanBindHost || '0.0.0.0').trim() || '0.0.0.0';
   const portaPreferita = Number(srcRete.portaPreferita) || 3456;
   const sessioneDurataOre = Math.max(1, Math.min(168, Number(srcRete.sessioneDurataOre) || 12));
+  const httpsAbilitato = Boolean(srcHttps.abilitato);
+  const certPath = String(srcHttps.certPath ?? '').trim();
+  const keyPath = String(srcHttps.keyPath ?? '').trim();
 
   if (!Number.isInteger(portaPreferita) || portaPreferita < 1024 || portaPreferita > 65535) {
     errors['rete.portaPreferita'] = 'La porta di rete deve essere un intero compreso tra 1024 e 65535.';
@@ -219,6 +224,13 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     errors['rete.lanBindHost'] =
       'Indirizzo IP di ascolto LAN non valido (usa 0.0.0.0 o un indirizzo IP valido della scheda di rete).';
   }
+  if (httpsAbilitato && (!certPath || !keyPath)) {
+    errors['rete.https'] =
+      'Con HTTPS abilitato devi specificare sia il percorso del certificato TLS (certPath) sia quello della chiave privata (keyPath).';
+  } else if (abilitaLan && !httpsAbilitato && !consentiHttpInChiaro) {
+    errors['rete.https'] =
+      'In modalità LAN con autenticazione è obbligatorio abilitare HTTPS con certificato e chiave validi per proteggere password e sessioni in rete (salvo eccezione esplicita sconsigliata rete.consentiHttpInChiaro: true).';
+  }
 
   const rete = {
     abilitaLan,
@@ -226,11 +238,12 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     portaPreferita,
     // Se la LAN viene abilitata, l'autenticazione è obbligatoria per sicurezza
     richiediAutenticazione: abilitaLan ? true : Boolean(srcRete.richiediAutenticazione),
+    consentiHttpInChiaro,
     sessioneDurataOre,
     https: {
-      abilitato: Boolean(srcHttps.abilitato),
-      certPath: String(srcHttps.certPath ?? '').trim(),
-      keyPath: String(srcHttps.keyPath ?? '').trim(),
+      abilitato: httpsAbilitato,
+      certPath,
+      keyPath,
     },
   };
 

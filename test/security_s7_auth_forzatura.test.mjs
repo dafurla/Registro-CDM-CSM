@@ -64,6 +64,7 @@ test('S7 Bootstrap admin bloccato da IP LAN non-loopback (403) e protetto da rac
     const cfg = loadConfigSync(tmpDir);
     cfg.rete.abilitaLan = true;
     cfg.rete.richiediAutenticazione = true;
+    cfg.rete.consentiHttpInChiaro = true;
     await saveConfig(cfg, tmpDir);
 
     // 1) Tentativo di bootstrap da postazione LAN remota (192.168.1.55) -> 403

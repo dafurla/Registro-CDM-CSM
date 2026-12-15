@@ -348,6 +348,10 @@ function recomputeLocalQuadratura() {
 }
 
 function renderSystemAlert() {
+  const lanBanner = document.getElementById('lanCleartextBanner');
+  if (lanBanner) {
+    lanBanner.classList.toggle('hidden', !appState?.insecureHttpLan);
+  }
   const banner = document.getElementById('systemAlertBanner');
   const txt = document.getElementById('systemAlertText');
   const ackBtn = document.getElementById('btnAckSystemAlert');
@@ -1538,6 +1542,12 @@ function renderConfigSection() {
     document.getElementById('cfgReteBindHost').value = cfg.rete.lanBindHost || '0.0.0.0';
     document.getElementById('cfgRetePorta').value = cfg.rete.portaPreferita || 3456;
     document.getElementById('cfgReteOreSessione').value = cfg.rete.sessioneDurataOre || 12;
+    const httpsChk = document.getElementById('cfgHttpsAbilitato');
+    const certInp = document.getElementById('cfgHttpsCertPath');
+    const keyInp = document.getElementById('cfgHttpsKeyPath');
+    if (httpsChk) httpsChk.checked = Boolean(cfg.rete.https?.abilitato);
+    if (certInp) certInp.value = cfg.rete.https?.certPath || '';
+    if (keyInp) keyInp.value = cfg.rete.https?.keyPath || '';
   }
 
   // 3.5 Profili stampante locali di questa postazione
@@ -2967,6 +2977,12 @@ async function saveFullConfigFromUi() {
       lanBindHost: document.getElementById('cfgReteBindHost').value.trim() || '0.0.0.0',
       portaPreferita: Number(document.getElementById('cfgRetePorta').value) || 3456,
       sessioneDurataOre: Number(document.getElementById('cfgReteOreSessione').value) || 12,
+      https: {
+        ...(appState.config?.rete?.https || {}),
+        abilitato: Boolean(document.getElementById('cfgHttpsAbilitato')?.checked),
+        certPath: (document.getElementById('cfgHttpsCertPath')?.value || '').trim(),
+        keyPath: (document.getElementById('cfgHttpsKeyPath')?.value || '').trim(),
+      },
     },
   };
 
