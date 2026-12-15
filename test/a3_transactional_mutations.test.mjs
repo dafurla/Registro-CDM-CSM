@@ -6,6 +6,7 @@ import path from 'node:path';
 import { startServer } from '../src/server.mjs';
 import { saveStore, loadStoreWithMeta } from '../src/store.mjs';
 import { appendAuditEvent } from '../src/audit.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-a3-tx-'));
@@ -22,6 +23,8 @@ test('A3 Fallimento saveStore non altera la memoria rispetto al disco e non scri
     init.cdmRows = [];
     init.csmRows = [];
     await saveStore(init, tmpDir);
+    const TEST_UNLOCK = 'Credenziale-Sblocco-Test-A3!';
+    saveForzaturaUnlockPasswordSync(TEST_UNLOCK, { dataDir: tmpDir, updatedBy: 'Admin Test' });
 
     let failStoreWrites = false;
     const customStoreSaver = async (data, dir, opts) => {
@@ -80,6 +83,7 @@ test('A3 Fallimento saveStore non altera la memoria rispetto al disco e non scri
           caliMorie: '0',
           destinatario: 'Cliente Test',
           _forzaGiacenza: true,
+          _passwordForzatura: TEST_UNLOCK,
           _motivoForzatura: 'Eccedenza pesatura per verifica transazionale',
         }),
       });
@@ -140,6 +144,7 @@ test('A3 Fallimento saveStore non altera la memoria rispetto al disco e non scri
           caliMorie: '0',
           destinatario: 'Cliente Test',
           _forzaGiacenza: true,
+          _passwordForzatura: TEST_UNLOCK,
           _motivoForzatura: 'Eccedenza pesatura confermata post-ripristino disco',
         }),
       });

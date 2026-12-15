@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../src/server.mjs';
 import { loadStoreWithMeta, saveStore } from '../src/store.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 import { computeStatistics } from '../src/stats.mjs';
 import { runIntegrityCheck } from '../src/integrity.mjs';
 import { composeCdmNoteForPdf } from '../src/validation.mjs';
@@ -144,13 +145,15 @@ test('Operatività CLAM: eliminazione e sostituzione righe in CDM e CSM + coeren
   }
 });
 
-test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazioni salvo Forzatura con password "CLAM" (CDM e CSM)', async () => {
+test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazioni salvo Forzatura amministrativa motivata (CDM e CSM)', async () => {
   const tmpDir = makeTempDir();
   try {
     const { state } = loadStoreWithMeta(tmpDir);
     state.cdmRows = [];
     state.csmRows = [];
     await saveStore(state, tmpDir);
+    const UNLOCK_CRED = 'Sblocco-Registro-Ufficiale-2026!';
+    saveForzaturaUnlockPasswordSync(UNLOCK_CRED, { dataDir: tmpDir, updatedBy: 'Admin Test' });
 
     const { server, port } = await startServer({
       startPort: 14821,
@@ -222,7 +225,7 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
       const okVerify = await fetch(`http://127.0.0.1:${port}/api/forzatura/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: 'CLAM' }),
+        body: JSON.stringify({ password: UNLOCK_CRED }),
       });
       assert.equal(okVerify.status, 200);
 
@@ -234,7 +237,7 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
         const putBlocked = await fetch(`http://127.0.0.1:${port}/api/rows/${reg}/${rowId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operatore: 'Mario', note: 'Tentativo senza password', expectedVersion: 2 }),
+          body: JSON.stringify({ operatore: 'Mario', note: 'Tentativo senza credenziale', expectedVersion: 2 }),
         });
         assert.equal(putBlocked.status, 409);
         assert.equal((await putBlocked.json()).code, 'RIGA_STAMPATA_UFFICIALE');
@@ -244,12 +247,13 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             operatore: 'Mario',
-            note: 'Pwd sbagliata',
+            note: 'Credenziale sbagliata',
             _passwordForzatura: '1234',
+            _motivoForzaturaStampata: 'Motivazione valida per test credenziale errata',
             expectedVersion: 2,
           }),
         });
-        assert.equal(putWrongPwd.status, 409);
+        assert.equal(putWrongPwd.status, 403);
 
         const delBlocked = await fetch(`http://127.0.0.1:${port}/api/rows/${reg}/${rowId}`, {
           method: 'DELETE',
@@ -260,14 +264,15 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
         assert.equal((await delBlocked.json()).code, 'RIGA_STAMPATA_UFFICIALE');
       }
 
-      // Con password "CLAM": modifica consentita sia su CDM che su CSM e tracciata nell'Audit Log
+      // Con credenziale di sblocco configurata e motivo >= 15 car.: modifica consentita sia su CDM che su CSM e tracciata nell'Audit Log
       const putCdmForced = await fetch(`http://127.0.0.1:${port}/api/rows/cdm/${cdmRow.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           operatore: 'Mario',
           note: 'Correzione autorizzata con Forzatura',
-          _passwordForzatura: 'CLAM',
+          _passwordForzatura: UNLOCK_CRED,
+          _motivoForzaturaStampata: 'Correzione errore materiale di trascrizione bolla',
           expectedVersion: 2,
         }),
       });
@@ -282,18 +287,24 @@ test('Operatività CLAM: Stampa su Registro Ufficiale blocca modifiche/eliminazi
         body: JSON.stringify({
           operatore: 'Mario',
           destinatario: 'Filiale Vicenza',
-          _passwordForzatura: 'CLAM',
+          _passwordForzatura: UNLOCK_CRED,
+          _motivoForzaturaStampata: 'Aggiornamento destinatario da rettifica documento trasporto',
           expectedVersion: 2,
         }),
       });
       assert.equal(putCsmForced.status, 200);
       assert.equal((await putCsmForced.json()).row.destinatario, 'Filiale Vicenza');
 
-      // Eliminazione forzata con password "CLAM" su CSM (dopo PUT forzata rowVersion = 3)
+      // Eliminazione forzata con credenziale di sblocco e motivo >= 15 car. su CSM (dopo PUT forzata rowVersion = 3)
       const delCsmForced = await fetch(`http://127.0.0.1:${port}/api/rows/csm/${csmRow.id}`, {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ operatore: 'Mario', _passwordForzatura: 'CLAM', expectedVersion: 3 }),
+        body: JSON.stringify({
+          operatore: 'Mario',
+          _passwordForzatura: UNLOCK_CRED,
+          motivo: 'Eliminazione registrazione duplicata previa verifica amministrativa',
+          expectedVersion: 3,
+        }),
       });
       assert.equal(delCsmForced.status, 200);
 
@@ -444,6 +455,8 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
     state.cdmRows = [];
     state.csmRows = [];
     await saveStore(state, tmpDir);
+    const UNLOCK_SALE_CRED = 'Sblocco-Vendite-Dirette-2026!';
+    saveForzaturaUnlockPasswordSync(UNLOCK_SALE_CRED, { dataDir: tmpDir, updatedBy: 'Admin Test' });
 
     const { server, port } = await startServer({
       startPort: 14841,
@@ -566,7 +579,7 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
       assert.equal(histRes.history.venditeDirette.length, 2);
       assert.equal(histRes.history.csmShipments.length, 1);
 
-      // 5) Se la riga CDM viene stampata su Registro Ufficiale, nuovi scarichi sono bloccati salvo Forzatura "CLAM"
+      // 5) Se la riga CDM viene stampata su Registro Ufficiale, nuovi scarichi sono bloccati salvo Forzatura autorizzata
       const confOut = await (
         await fetch(`http://127.0.0.1:${port}/api/print/confirm/cdm`, {
           method: 'POST',
@@ -593,7 +606,8 @@ test('Operatività CLAM: Vendite Dirette multiple (DdT + Fattura) e quota inviat
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             operatore: 'Operatore CDM',
-            _passwordForzatura: 'CLAM',
+            _passwordForzatura: UNLOCK_SALE_CRED,
+            _motivoForzaturaStampata: 'Annullamento fattura vendita diretta errata su riga stampata',
             expectedVersion: printedCdmVer,
           }),
         }

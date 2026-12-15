@@ -516,6 +516,17 @@
                   <button type="button" class="btn btn-sm btn-primary" id="btnCreateUser">➕ Crea Utente</button>
                 </div>
                 <div id="usersManageList" style="max-height:195px;overflow-y:auto;"></div>
+
+                <hr style="border:none;border-top:1px solid #e2e8f0;margin:12px 0;" />
+                <h3>🔓 Credenziale Amministrativa di Sblocco Forzature (Modalità Locale)</h3>
+                <p id="forzaturaSetupStatusText" class="muted" style="margin:2px 0 8px;font-size:12px;">
+                  In modalità senza autenticazione utenti, le forzature (modifica/eliminazione di righe stampate e superamento giacenza) sono disabilitate finché l'amministratore non imposta una credenziale dedicata (minimo 12 caratteri).
+                </p>
+                <div class="add-item-row" style="flex-wrap:wrap;">
+                  <input type="password" id="forzaturaCurrentPwdCfg" placeholder="Credenziale attuale (per modifica)" style="min-width:165px;" class="hidden" autocomplete="off" />
+                  <input type="password" id="forzaturaNewPwdCfg" placeholder="Nuova credenziale (min. 12 car.)" style="min-width:190px;" autocomplete="new-password" />
+                  <button type="button" class="btn btn-sm btn-primary" id="btnSaveForzaturaUnlock">🔐 Configura Credenziale</button>
+                </div>
               </div>
             </div>
           </div>
@@ -738,16 +749,20 @@
       <h3>⚠️ Attenzione: Superamento Giacenza Partita CDM</h3>
       <p id="forzaGiacenzaDesc" style="font-weight:600;color:#991b1b;"></p>
       <p class="muted">
-        Per procedere comunque è richiesta una conferma esplicita con motivazione, che verrà registrata nel registro di audit.
+        Per procedere comunque è richiesta l'autorizzazione amministrativa di forzatura e una motivazione dettagliata (minimo 15 caratteri non banali), registrate nel registro di audit.
       </p>
       <form id="formForzaGiacenza">
         <div class="field-group" style="margin-bottom:10px;">
           <label for="forzaOperatore">Operatore *</label>
           <input type="text" id="forzaOperatore" list="datalistOperatori" required placeholder="Nome operatore" />
         </div>
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="forzaMotivo">Motivo dettagliato del superamento giacenza (min. 15 caratteri) *</label>
+          <input type="text" id="forzaMotivo" required minlength="15" placeholder="Es. Tolleranza pesatura post-sgocciolatura verificata su bilancia" />
+        </div>
         <div class="field-group" style="margin-bottom:12px;">
-          <label for="forzaMotivo">Motivo del superamento giacenza *</label>
-          <input type="text" id="forzaMotivo" required minlength="3" placeholder="Es. Tolleranza pesatura post-sgocciolatura" />
+          <label for="forzaPasswordInput" id="forzaPasswordLabel">Credenziale di Forzatura / Riautenticazione *</label>
+          <input type="password" id="forzaPasswordInput" required autocomplete="off" placeholder="Inserisci password amministratore o credenziale di sblocco..." />
         </div>
         <div id="forzaErrorMsg" class="field-msg error hidden"></div>
         <div class="modal-actions">
@@ -853,17 +868,27 @@
       <h3>🔓 Forzatura Modifica Registro Ufficiale</h3>
       <p id="forzaturaRowDesc" class="muted"></p>
       <p class="muted" style="margin-top:4px;">
-        Questa riga risulta già <strong>stampata su registro ufficiale</strong>. Inserisci la password di forzatura per abilitare modifica, sostituzione o eliminazione (operazione tracciata nell’Audit Log).
+        Questa riga risulta già <strong>stampata su registro ufficiale</strong>. Inserisci una motivazione descrittiva obbligatoria (minimo 15 caratteri) e la credenziale di forzatura / riautenticazione per abilitare l'intervento (tracciato nell’Audit Log).
       </p>
       <form id="formForzaturaClam">
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="forzaturaMotivoInput">Motivo obbligatorio della forzatura (min. 15 caratteri) *</label>
+          <input
+            type="text"
+            id="forzaturaMotivoInput"
+            required
+            minlength="15"
+            placeholder="Es. Rettifica errore materiale di trascrizione bolla d'ingresso..."
+          />
+        </div>
         <div class="field-group" style="margin-bottom:12px;">
-          <label for="forzaturaPasswordInput">Password di Forzatura *</label>
+          <label for="forzaturaPasswordInput">Credenziale di Forzatura / Riautenticazione *</label>
           <input
             type="password"
             id="forzaturaPasswordInput"
             required
             autocomplete="off"
-            placeholder="Inserisci password di forzatura..."
+            placeholder="Inserisci password amministratore o credenziale di sblocco..."
           />
         </div>
         <div id="forzaturaErrorMsg" class="field-msg error hidden"></div>

@@ -37,6 +37,10 @@ export function appendAuditEvent(dataDir = DEFAULT_DATA_DIR, event = {}) {
       prima: event.prima !== undefined ? event.prima : null,
       dopo: event.dopo !== undefined ? event.dopo : null,
       dettagli: event.dettagli || null,
+      ...(event.identitaForzatura ? { identitaForzatura: event.identitaForzatura } : {}),
+      ...(event.operatoreVerificato !== undefined
+        ? { operatoreVerificato: Boolean(event.operatoreVerificato) }
+        : {}),
     };
 
     const line = JSON.stringify(record) + '\n';

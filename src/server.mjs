@@ -77,6 +77,15 @@ import {
   canRolePerform,
   createAuthSessionManager,
 } from './auth.mjs';
+import {
+  loadForzaturaConfigSync,
+  saveForzaturaUnlockPassword,
+  verifyUnlockRecordConstantTime,
+  validateUnlockPasswordChoice,
+  validateForzaturaMotivo,
+  createForzaturaRateLimiter,
+  createDualConsensusManager,
+} from './forzatura.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1073,17 +1082,6 @@ function isLoopbackAddress(addr) {
   return false;
 }
 
-const FORZATURA_PASSWORD = 'CLAM';
-const FORZATURA_EXPECTED_DIGEST = crypto.createHash('sha256').update(FORZATURA_PASSWORD, 'utf8').digest();
-
-function verifyForzaturaPassword(candidate) {
-  if (typeof candidate !== 'string') return false;
-  const trimmed = candidate.trim();
-  if (!trimmed || trimmed.length > 128) return false;
-  const candDigest = crypto.createHash('sha256').update(trimmed, 'utf8').digest();
-  return crypto.timingSafeEqual(candDigest, FORZATURA_EXPECTED_DIGEST);
-}
-
 export function createAppServer({
   dataDir = DEFAULT_DATA_DIR,
   isHttps = false,
@@ -1092,11 +1090,18 @@ export function createAppServer({
   usersSaver = saveUsers,
   auditAppender = appendAuditEvent,
   auditRetryMs = 2000,
+  forzaturaClockFn = () => Date.now(),
+  forzaturaBackoffMs = undefined,
 } = {}) {
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
+  let forzaturaUnlockRecord = loadForzaturaConfigSync(dataDir);
   const authSessions = createAuthSessionManager();
-  const forzaturaLimiter = createAuthSessionManager();
+  const forzaturaLimiter = createForzaturaRateLimiter({
+    clockFn: forzaturaClockFn,
+    ...(Array.isArray(forzaturaBackoffMs) ? { backoffScheduleMs: forzaturaBackoffMs } : {}),
+  });
+  const dualConsensus = createDualConsensusManager({ clockFn: forzaturaClockFn });
 
   const initialLoad = loadStoreWithMeta(dataDir);
   let state = initialLoad.readOnlyCorrupt
@@ -1406,28 +1411,277 @@ export function createAppServer({
     return true;
   };
 
-  const evaluateInlineForzatura = (req, res, payload) => {
-    const rawCandidate = payload?._passwordForzatura;
-    const candidate = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
-    if (!candidate) {
-      return { allowed: false, responded: false };
-    }
+  const hasPrintedRowForzaturaAttempt = (payload, { includeGenericMotivo = false } = {}) =>
+    Boolean(
+      payload?._forzaStampata ||
+        payload?._passwordForzatura !== undefined ||
+        payload?._motivoForzaturaStampata !== undefined ||
+        payload?._dualApprovalId !== undefined ||
+        (includeGenericMotivo && payload?.motivo !== undefined)
+    );
+
+  const authorizeForzaturaOperation = async ({
+    req,
+    res,
+    payload = {},
+    rawMotivo = '',
+    requireMotivo = true,
+    scopeKey = 'forzatura',
+    registro = null,
+    idRiga = null,
+    partita = null,
+  }) => {
     const clientIp = req.socket?.remoteAddress || 'unknown';
-    const rl = forzaturaLimiter.checkRateLimit(clientIp);
+    const authActive = isAuthEnabled();
+    const authUser = getAuthenticatedUser(req);
+    const operatore = resolveOperatore(req, payload) || 'Operatore';
+    const rlKeys = [
+      `ip:${clientIp}`,
+      authUser ? `user:${authUser.username}` : `op:${operatore.toLowerCase()}`,
+    ];
+
+    const rl = forzaturaLimiter.checkKeys(rlKeys);
     if (rl.blocked) {
       res.setHeader('Retry-After', String(rl.retryAfterSec));
+      await recordAuditEvents({
+        utente: operatore,
+        azione: 'FORZATURA_BLOCCATA_RATELIMIT',
+        registro,
+        idRiga,
+        partita,
+        motivo: rl.persistent
+          ? 'Tentativo di forzatura sotto blocco persistente fino al riavvio'
+          : `Tentativo di forzatura durante backoff (${rl.retryAfterSec}s)`,
+        dettagli: { ip: clientIp, persistent: rl.persistent, username: authUser?.username || null },
+      });
       sendJson(res, 429, {
         ok: false,
-        error: `Troppi tentativi di forzatura errati. Riprova tra ${rl.retryAfterSec} secondi.`,
+        code: rl.persistent ? 'FORZATURA_BLOCCO_PERSISTENTE' : 'FORZATURA_TROPPI_TENTATIVI',
+        error: rl.persistent
+          ? 'Forzatura bloccata in modo persistente per troppi tentativi errati. È necessario il riavvio del server dopo verifica amministrativa.'
+          : `Troppi tentativi di forzatura errati. Riprova tra ${rl.retryAfterSec} secondi.`,
       });
-      return { allowed: false, responded: true };
+      return { ok: false, responded: true };
     }
-    if (!verifyForzaturaPassword(candidate)) {
-      forzaturaLimiter.recordFailedLogin(clientIp);
-      return { allowed: false, responded: false };
+
+    const rawPwd =
+      payload?._passwordForzatura !== undefined ? payload._passwordForzatura : payload?.password;
+    const candidate = typeof rawPwd === 'string' ? rawPwd : '';
+
+    if (authActive) {
+      if (!authUser) {
+        sendJson(res, 401, {
+          ok: false,
+          code: 'AUTH_REQUIRED',
+          error: 'Sessione non autenticata: effettua il login.',
+        });
+        return { ok: false, responded: true };
+      }
+      const allowedRoles = Array.isArray(appConfig.forzatura?.ruoliAutorizzati)
+        ? appConfig.forzatura.ruoliAutorizzati
+        : ['admin'];
+      if (!allowedRoles.includes(authUser.ruolo)) {
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'FORZATURA_NEGATA_RUOLO',
+          registro,
+          idRiga,
+          partita,
+          motivo: `Ruolo ${authUser.ruolo} non autorizzato alla forzatura`,
+          dettagli: { username: authUser.username, ruolo: authUser.ruolo, ip: clientIp },
+        });
+        sendJson(res, 403, {
+          ok: false,
+          code: 'RUOLO_NON_AUTORIZZATO_FORZATURA',
+          error: `Il ruolo "${ROLE_LABELS_IT[authUser.ruolo] || authUser.ruolo}" non è autorizzato a eseguire forzature.`,
+        });
+        return { ok: false, responded: true };
+      }
+      if (!candidate) {
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'FORZATURA_SENZA_CREDENZIALE',
+          registro,
+          idRiga,
+          partita,
+          motivo: 'Tentativo di forzatura privo di riautenticazione utente',
+          dettagli: { username: authUser.username, ip: clientIp },
+        });
+        sendJson(res, 403, {
+          ok: false,
+          code: 'CREDENZIALE_FORZATURA_RICHIESTA',
+          error: 'Riautenticazione obbligatoria: inserisci la tua password utente per autorizzare la forzatura.',
+        });
+        return { ok: false, responded: true };
+      }
+      if (!verifyUserPasswordConstantTime(candidate, authUser)) {
+        const nextRl = forzaturaLimiter.recordFailure(rlKeys);
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'FORZATURA_PASSWORD_ERRATA',
+          registro,
+          idRiga,
+          partita,
+          motivo: 'Riautenticazione utente fallita durante forzatura',
+          dettagli: {
+            username: authUser.username,
+            ruolo: authUser.ruolo,
+            ip: clientIp,
+            bloccoAttivato: nextRl.blocked,
+            bloccoPersistente: nextRl.persistent,
+          },
+        });
+        sendJson(res, 403, {
+          ok: false,
+          code: 'PASSWORD_FORZATURA_ERRATA',
+          error: 'Password utente di riautenticazione non corretta.',
+        });
+        return { ok: false, responded: true };
+      }
+      forzaturaLimiter.recordSuccess(rlKeys);
+    } else {
+      if (!forzaturaUnlockRecord) {
+        verifyUnlockRecordConstantTime(candidate || 'forzatura-disabilitata', null);
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'FORZATURA_NON_CONFIGURATA',
+          registro,
+          idRiga,
+          partita,
+          motivo: 'Tentativo di forzatura con credenziale di sblocco non ancora configurata',
+          dettagli: { ip: clientIp },
+        });
+        sendJson(res, 403, {
+          ok: false,
+          code: 'FORZATURA_NON_CONFIGURATA',
+          error:
+            'La forzatura è disabilitata: nessuna credenziale amministrativa di sblocco è configurata. Impostala dalla scheda Impostazioni → Sicurezza prima di procedere.',
+        });
+        return { ok: false, responded: true };
+      }
+      if (!candidate) {
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'FORZATURA_SENZA_CREDENZIALE',
+          registro,
+          idRiga,
+          partita,
+          motivo: 'Tentativo di forzatura senza credenziale di sblocco',
+          dettagli: { ip: clientIp },
+        });
+        sendJson(res, 403, {
+          ok: false,
+          code: 'CREDENZIALE_FORZATURA_RICHIESTA',
+          error: 'Credenziale amministrativa di sblocco obbligatoria per autorizzare la forzatura.',
+        });
+        return { ok: false, responded: true };
+      }
+      if (!verifyUnlockRecordConstantTime(candidate, forzaturaUnlockRecord)) {
+        const nextRl = forzaturaLimiter.recordFailure(rlKeys);
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'FORZATURA_PASSWORD_ERRATA',
+          registro,
+          idRiga,
+          partita,
+          motivo: 'Tentativo di forzatura con credenziale di sblocco errata',
+          dettagli: {
+            ip: clientIp,
+            bloccoAttivato: nextRl.blocked,
+            bloccoPersistente: nextRl.persistent,
+          },
+        });
+        sendJson(res, 403, {
+          ok: false,
+          code: 'PASSWORD_FORZATURA_ERRATA',
+          error: 'Credenziale amministrativa di sblocco non corretta.',
+        });
+        return { ok: false, responded: true };
+      }
+      forzaturaLimiter.recordSuccess(rlKeys);
     }
-    forzaturaLimiter.clearFailedLogins(clientIp);
-    return { allowed: true, responded: false };
+
+    let validatedMotivo = '';
+    if (requireMotivo) {
+      const motVal = validateForzaturaMotivo(rawMotivo);
+      if (!motVal.ok) {
+        sendJson(res, 422, {
+          ok: false,
+          code: motVal.code,
+          error: motVal.error,
+        });
+        return { ok: false, responded: true };
+      }
+      validatedMotivo = motVal.motivo;
+    }
+
+    let approvatoreSecondario = null;
+    let consumeDualApproval = () => {};
+    if (authActive && appConfig.forzatura?.doppioConsenso?.abilitato && requireMotivo) {
+      const dualId = String(payload?._dualApprovalId || '').trim();
+      const minutiValidita = appConfig.forzatura.doppioConsenso.minutiValidita || 10;
+      if (!dualId) {
+        const pending = dualConsensus.createOrReuseRequest({
+          requestedByUser: authUser,
+          scopeKey,
+          motivo: validatedMotivo,
+          minutiValidita,
+        });
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'FORZATURA_DOPPIO_CONSENSO_RICHIESTO',
+          registro,
+          idRiga,
+          partita,
+          motivo: validatedMotivo,
+          dettagli: {
+            approvalId: pending.approvalId,
+            requestedBy: authUser.username,
+            expiresInSec: pending.expiresInSec,
+          },
+        });
+        sendJson(res, 403, {
+          ok: false,
+          code: 'DOPPIO_CONSENSO_RICHIESTO',
+          approvalId: pending.approvalId,
+          expiresInSec: pending.expiresInSec,
+          error: `È attivo il doppio consenso: un secondo Amministratore deve approvare la forzatura (codice ${pending.approvalId}) entro ${minutiValidita} minuti.`,
+        });
+        return { ok: false, responded: true };
+      }
+      const verDual = dualConsensus.verifyApprovedToken({
+        approvalId: dualId,
+        primaryUser: authUser,
+        scopeKey,
+      });
+      if (!verDual.ok) {
+        sendJson(res, 403, {
+          ok: false,
+          code: verDual.code,
+          error: verDual.error,
+        });
+        return { ok: false, responded: true };
+      }
+      approvatoreSecondario = verDual.approver;
+      consumeDualApproval = verDual.consume;
+    }
+
+    return {
+      ok: true,
+      responded: false,
+      motivo: validatedMotivo,
+      consumeDualApproval,
+      identitaForzatura: {
+        modalita: authActive ? 'utente_autenticato' : 'credenziale_sblocco_locale',
+        userId: authUser?.id || null,
+        username: authUser?.username || null,
+        nomeCompleto: authUser?.nomeCompleto || null,
+        ruolo: authUser?.ruolo || null,
+        operatore,
+        ip: clientIp,
+        approvatoreSecondario,
+      },
+    };
   };
 
   const requestHandler = async (req, res) => {
@@ -1602,7 +1856,191 @@ export function createAppServer({
         if (!requireAccess(req, res, 'read').ok) return;
       }
 
-      // --- API VERIFICA PASSWORD DI FORZATURA REGISTRO UFFICIALE ("CLAM") ---
+      // --- API CREDENZIALE DI FORZATURA, SETUP/CAMBIO PASSWORD DI SBLOCCO E DOPPIO CONSENSO (A5) ---
+      if (pathname === '/api/forzatura/status' && req.method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          configured: Boolean(forzaturaUnlockRecord),
+          authEnabled: isAuthEnabled(),
+          policy: appConfig.forzatura || {
+            ruoliAutorizzati: ['admin'],
+            doppioConsenso: { abilitato: false, minutiValidita: 10 },
+          },
+        });
+      }
+
+      if (pathname === '/api/forzatura/setup' && req.method === 'POST') {
+        const clientIp = req.socket?.remoteAddress || '';
+        if (isAuthEnabled()) {
+          if (!requireAccess(req, res, 'admin').ok) return;
+        } else if (!isLoopbackAddress(clientIp)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error:
+              'La configurazione iniziale della credenziale di sblocco è consentita esclusivamente dalla postazione locale (127.0.0.1).',
+          });
+        }
+        if (forzaturaUnlockRecord) {
+          return sendJson(res, 409, {
+            ok: false,
+            code: 'FORZATURA_GIA_CONFIGURATA',
+            error:
+              'La credenziale di sblocco è già configurata. Usa la procedura di modifica fornendo la credenziale attuale.',
+          });
+        }
+        const payload = await readJsonObject(req);
+        const operatore = resolveOperatore(req, payload) || 'Amministratore';
+        const val = validateUnlockPasswordChoice(payload.password);
+        if (!val.ok) {
+          return sendJson(res, 422, { ok: false, error: val.error });
+        }
+        const saved = await withStoreLock(dataDir, async () => {
+          const currentOnDisk = loadForzaturaConfigSync(dataDir);
+          if (currentOnDisk) return null;
+          const rec = await saveForzaturaUnlockPassword(payload.password, {
+            dataDir,
+            updatedBy: operatore,
+          });
+          forzaturaUnlockRecord = rec;
+          return rec;
+        });
+        if (!saved) {
+          return sendJson(res, 409, {
+            ok: false,
+            code: 'FORZATURA_GIA_CONFIGURATA',
+            error: 'La credenziale di sblocco è già stata configurata.',
+          });
+        }
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'CONFIGURAZIONE_PASSWORD_SBLOCCO',
+          motivo: 'Impostazione iniziale della credenziale amministrativa di sblocco forzature',
+        });
+        return sendJson(res, 201, { ok: true, configured: true });
+      }
+
+      if (pathname === '/api/forzatura/change' && req.method === 'POST') {
+        if (isAuthEnabled()) {
+          if (!requireAccess(req, res, 'admin').ok) return;
+        }
+        if (!forzaturaUnlockRecord) {
+          return sendJson(res, 404, {
+            ok: false,
+            code: 'FORZATURA_NON_CONFIGURATA',
+            error: 'Nessuna credenziale di sblocco configurata: esegui prima la configurazione iniziale.',
+          });
+        }
+        const payload = await readJsonObject(req);
+        const operatore = resolveOperatore(req, payload) || 'Amministratore';
+        const clientIp = req.socket?.remoteAddress || 'unknown';
+        const rlKeys = [`ip:${clientIp}`, `op:${operatore.toLowerCase()}`];
+        const rl = forzaturaLimiter.checkKeys(rlKeys);
+        if (rl.blocked) {
+          res.setHeader('Retry-After', String(rl.retryAfterSec));
+          return sendJson(res, 429, {
+            ok: false,
+            code: rl.persistent ? 'FORZATURA_BLOCCO_PERSISTENTE' : 'FORZATURA_TROPPI_TENTATIVI',
+            error: rl.persistent
+              ? 'Modifica bloccata in modo persistente fino al riavvio del server.'
+              : `Troppi tentativi errati. Riprova tra ${rl.retryAfterSec} secondi.`,
+          });
+        }
+        if (!verifyUnlockRecordConstantTime(payload.currentPassword, forzaturaUnlockRecord)) {
+          forzaturaLimiter.recordFailure(rlKeys);
+          await recordAuditEvents({
+            utente: operatore,
+            azione: 'FORZATURA_PASSWORD_ERRATA',
+            motivo: 'Credenziale attuale errata durante tentativo di cambio credenziale di sblocco',
+          });
+          return sendJson(res, 403, {
+            ok: false,
+            code: 'PASSWORD_FORZATURA_ERRATA',
+            error: 'Credenziale attuale non corretta.',
+          });
+        }
+        forzaturaLimiter.recordSuccess(rlKeys);
+        const val = validateUnlockPasswordChoice(payload.newPassword);
+        if (!val.ok) {
+          return sendJson(res, 422, { ok: false, error: val.error });
+        }
+        await withStoreLock(dataDir, async () => {
+          forzaturaUnlockRecord = await saveForzaturaUnlockPassword(payload.newPassword, {
+            dataDir,
+            updatedBy: operatore,
+          });
+        });
+        await recordAuditEvents({
+          utente: operatore,
+          azione: 'MODIFICA_PASSWORD_SBLOCCO',
+          motivo: 'Aggiornamento esplicito della credenziale amministrativa di sblocco',
+        });
+        return sendJson(res, 200, { ok: true, configured: true });
+      }
+
+      if (pathname === '/api/forzatura/dual-approve' && req.method === 'POST') {
+        if (!isAuthEnabled()) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: 'Il doppio consenso richiede la modalità con autenticazione utenti attiva.',
+          });
+        }
+        const access = requireAccess(req, res, 'admin');
+        if (!access.ok) return;
+        const payload = await readJsonObject(req);
+        const approver = access.user;
+        const clientIp = req.socket?.remoteAddress || 'unknown';
+        const rlKeys = [`ip:${clientIp}`, `user:${approver.username}`];
+        const rl = forzaturaLimiter.checkKeys(rlKeys);
+        if (rl.blocked) {
+          res.setHeader('Retry-After', String(rl.retryAfterSec));
+          return sendJson(res, 429, {
+            ok: false,
+            code: rl.persistent ? 'FORZATURA_BLOCCO_PERSISTENTE' : 'FORZATURA_TROPPI_TENTATIVI',
+            error: `Troppi tentativi errati. Riprova tra ${rl.retryAfterSec} secondi.`,
+          });
+        }
+        if (!verifyUserPasswordConstantTime(payload.password, approver)) {
+          forzaturaLimiter.recordFailure(rlKeys);
+          await recordAuditEvents({
+            utente: approver.nomeCompleto || approver.username,
+            azione: 'FORZATURA_PASSWORD_ERRATA',
+            motivo: 'Password errata durante conferma doppio consenso',
+            dettagli: { username: approver.username, ip: clientIp },
+          });
+          return sendJson(res, 403, {
+            ok: false,
+            code: 'PASSWORD_FORZATURA_ERRATA',
+            error: 'Password amministratore non corretta.',
+          });
+        }
+        forzaturaLimiter.recordSuccess(rlKeys);
+        const approvalId = String(payload.approvalId || '').trim();
+        const result = dualConsensus.approveRequest({ approvalId, approverUser: approver });
+        if (!result.ok) {
+          return sendJson(res, result.status, {
+            ok: false,
+            code: result.code,
+            error: result.error,
+          });
+        }
+        await recordAuditEvents({
+          utente: approver.nomeCompleto || approver.username,
+          azione: 'FORZATURA_DOPPIO_CONSENSO_APPROVATO',
+          motivo: result.record.motivo,
+          dettagli: {
+            approvalId,
+            requestedBy: result.record.requestedByUsername,
+            approvedBy: approver.username,
+            scopeKey: result.record.scopeKey,
+          },
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          approvalId,
+          approvedBy: sanitizeUser(approver),
+        });
+      }
+
       if (pathname === '/api/forzatura/verify' && req.method === 'POST') {
         const payload = await readJsonObject(req, { optional: true });
         const neededPerm =
@@ -1612,34 +2050,24 @@ export function createAppServer({
               ? 'write_cdm'
               : 'write_any';
         if (!requireAccess(req, res, neededPerm).ok) return;
-        const clientIp = req.socket?.remoteAddress || 'unknown';
-        const rl = forzaturaLimiter.checkRateLimit(clientIp);
-        if (rl.blocked) {
-          res.setHeader('Retry-After', String(rl.retryAfterSec));
-          return sendJson(res, 429, {
-            ok: false,
-            error: `Troppi tentativi di forzatura errati. Riprova tra ${rl.retryAfterSec} secondi.`,
-          });
-        }
-        const operatore = resolveOperatore(req, payload) || 'Operatore';
-        const pwd = typeof payload.password === 'string' ? payload.password : '';
-        if (!verifyForzaturaPassword(pwd)) {
-          forzaturaLimiter.recordFailedLogin(clientIp);
-          await recordAuditEvents({
-            utente: operatore,
-            azione: 'FORZATURA_PASSWORD_ERRATA',
-            registro: payload.registro || null,
-            idRiga: payload.idRiga || null,
-            motivo: 'Tentativo di sblocco Forzatura con password errata',
-          });
-          return sendJson(res, 403, {
-            ok: false,
-            code: 'PASSWORD_FORZATURA_ERRATA',
-            error: 'Password di forzatura non corretta.',
-          });
-        }
-        forzaturaLimiter.clearFailedLogins(clientIp);
-        return sendJson(res, 200, { ok: true });
+        const hasMotivo = payload.motivo !== undefined && String(payload.motivo).trim() !== '';
+        const authRes = await authorizeForzaturaOperation({
+          req,
+          res,
+          payload,
+          rawMotivo: payload.motivo,
+          requireMotivo: hasMotivo,
+          scopeKey: `verify:${payload.registro || 'any'}:${payload.idRiga || 'any'}`,
+          registro: payload.registro || null,
+          idRiga: payload.idRiga || null,
+        });
+        if (!authRes.ok) return;
+        return sendJson(res, 200, {
+          ok: true,
+          dualConsensusRequired: Boolean(
+            isAuthEnabled() && appConfig.forzatura?.doppioConsenso?.abilitato
+          ),
+        });
       }
 
       const resolveTargetVolume = (type, volumeIdParam = '') => {
@@ -1992,6 +2420,7 @@ export function createAppServer({
           volumesSummary: buildVolumesSummary(state, appConfig),
           currentUser: sanitizeUser(getAuthenticatedUser(req)),
           authEnabled: isAuthEnabled(),
+          forzaturaConfigured: Boolean(forzaturaUnlockRecord),
           systemAlert,
           readOnlyCorrupt,
           quadratura: getQuadraturaSnapshot(),
@@ -2490,6 +2919,7 @@ export function createAppServer({
             );
           }
 
+          let pendingGiacenzaAudit = null;
           if (type === 'cdm' && String(payload._venditaNumDoc ?? '').trim()) {
             const saleVal = validateVenditaDirettaPayload(
               {
@@ -2517,8 +2947,7 @@ export function createAppServer({
               );
             }
             if (saleVal.sale.quantitaGrams > valRes.normalized.quantitaUscitaGrams) {
-              const motivoForzatura = String(payload._motivoForzatura || '').trim();
-              if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+              if (!payload._forzaGiacenza) {
                 return abort(
                   sendJson(res, 409, {
                     ok: false,
@@ -2527,18 +2956,34 @@ export function createAppServer({
                   })
                 );
               }
-              queueAudit({
+              const forzAuth = await authorizeForzaturaOperation({
+                req,
+                res,
+                payload,
+                rawMotivo: payload._motivoForzatura,
+                scopeKey: `giacenza:post:cdm:${valRes.normalized.partita}`,
+                registro: 'cdm',
+                partita: valRes.normalized.partita,
+              });
+              if (!forzAuth.ok) return abort();
+              forzAuth.consumeDualApproval();
+              pendingGiacenzaAudit = {
                 utente: operatore,
                 azione: 'FORZATURA_GIACENZA',
                 registro: 'cdm',
                 partita: valRes.normalized.partita,
-                motivo: motivoForzatura,
+                motivo: forzAuth.motivo,
+                identitaForzatura: forzAuth.identitaForzatura,
+                prima: {
+                  partitaCdm: valRes.normalized.partita,
+                  uscitaNettaGrams: valRes.normalized.quantitaUscitaGrams,
+                },
                 dettagli: {
                   partitaCdm: valRes.normalized.partita,
                   uscitaNettaGrams: valRes.normalized.quantitaUscitaGrams,
                   candidateGrams: saleVal.sale.quantitaGrams,
                 },
-              });
+              };
             }
             valRes.normalized.venditeDirette = [
               {
@@ -2558,8 +3003,7 @@ export function createAppServer({
               valRes.normalized
             );
             if (giacCheck.exceeds) {
-              const motivoForzatura = String(payload._motivoForzatura || '').trim();
-              if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+              if (!payload._forzaGiacenza) {
                 return abort(
                   sendJson(res, 409, {
                     ok: false,
@@ -2569,14 +3013,30 @@ export function createAppServer({
                   })
                 );
               }
-              queueAudit({
+              const forzAuth = await authorizeForzaturaOperation({
+                req,
+                res,
+                payload,
+                rawMotivo: payload._motivoForzatura,
+                scopeKey: `giacenza:post:csm:${valRes.normalized.partitaCdm || valRes.normalized.partita}`,
+                registro: 'csm',
+                partita: valRes.normalized.partita,
+              });
+              if (!forzAuth.ok) return abort();
+              forzAuth.consumeDualApproval();
+              pendingGiacenzaAudit = {
                 utente: operatore,
                 azione: 'FORZATURA_GIACENZA',
                 registro: 'csm',
                 partita: valRes.normalized.partita,
-                motivo: motivoForzatura,
+                motivo: forzAuth.motivo,
+                identitaForzatura: forzAuth.identitaForzatura,
+                prima: {
+                  partitaCdm: giacCheck.partitaCdm,
+                  disponibilePrimaGrams: giacCheck.disponibilePrimaGrams,
+                },
                 dettagli: giacCheck,
-              });
+              };
             }
           }
 
@@ -2652,6 +3112,7 @@ export function createAppServer({
           delete newRow._venditaQuantita;
           delete newRow._forzaGiacenza;
           delete newRow._motivoForzatura;
+          delete newRow._dualApprovalId;
           delete newRow._autoPartita;
           delete newRow._operatore;
           delete newRow.operatore;
@@ -2739,6 +3200,14 @@ export function createAppServer({
             }
           }
           syncCatalogsAndFlatArrays(draftState);
+
+          if (pendingGiacenzaAudit) {
+            queueAudit({
+              ...pendingGiacenzaAudit,
+              idRiga: newRow.id,
+              dopo: structuredClone(newRow),
+            });
+          }
 
           queueAudit({
             utente: operatore,
@@ -2951,7 +3420,7 @@ export function createAppServer({
         });
       }
 
-      // API: Modifica ed Eliminazione singola riga (bloccata se già STAMPATA su registro ufficiale salvo Forzatura con password "CLAM")
+      // API: Modifica ed Eliminazione singola riga (bloccata se già STAMPATA su registro ufficiale salvo Forzatura autorizzata)
       const rowMatch = /^\/api\/rows\/(cdm|csm)\/([^/]+)$/.exec(pathname);
       if (rowMatch) {
         if (!ensureWritableOr409(res)) return;
@@ -2983,10 +3452,9 @@ export function createAppServer({
               return abort();
             }
 
+            let printedDeleteAuth = null;
             if (existing.stampata === true) {
-              const forz = evaluateInlineForzatura(req, res, payload);
-              if (forz.responded) return abort();
-              if (!forz.allowed) {
+              if (!hasPrintedRowForzaturaAttempt(payload, { includeGenericMotivo: true })) {
                 return abort(
                   sendJson(res, 409, {
                     ok: false,
@@ -2996,6 +3464,18 @@ export function createAppServer({
                   })
                 );
               }
+              printedDeleteAuth = await authorizeForzaturaOperation({
+                req,
+                res,
+                payload,
+                rawMotivo: payload._motivoForzaturaStampata ?? payload.motivo,
+                scopeKey: `delete:${type}:${id}`,
+                registro: type,
+                idRiga: id,
+                partita: existing.partita,
+              });
+              if (!printedDeleteAuth.ok) return abort();
+              printedDeleteAuth.consumeDualApproval();
             } else {
               const hasPrintedAfter = draftState[listKey]
                 .slice(idx + 1)
@@ -3025,12 +3505,15 @@ export function createAppServer({
               registro: type,
               idRiga: id,
               partita: prima.partita,
-              motivo: String(
-                payload.motivo ||
-                  (payload.perSostituzione
-                    ? 'Eliminazione riga per sostituzione'
-                    : 'Eliminazione riga')
-              ).trim(),
+              motivo: printedDeleteAuth
+                ? printedDeleteAuth.motivo
+                : String(
+                    payload.motivo ||
+                      (payload.perSostituzione
+                        ? 'Eliminazione riga per sostituzione'
+                        : 'Eliminazione riga')
+                  ).trim(),
+              ...(printedDeleteAuth ? { identitaForzatura: printedDeleteAuth.identitaForzatura } : {}),
               prima,
               dopo: null,
             });
@@ -3081,10 +3564,9 @@ export function createAppServer({
                 })
               );
             }
+            let printedPutAuth = null;
             if (existing.stampata === true) {
-              const forz = evaluateInlineForzatura(req, res, payload);
-              if (forz.responded) return abort();
-              if (!forz.allowed) {
+              if (!hasPrintedRowForzaturaAttempt(payload)) {
                 return abort(
                   sendJson(res, 409, {
                     ok: false,
@@ -3094,6 +3576,18 @@ export function createAppServer({
                   })
                 );
               }
+              printedPutAuth = await authorizeForzaturaOperation({
+                req,
+                res,
+                payload,
+                rawMotivo: payload._motivoForzaturaStampata ?? payload.motivo,
+                scopeKey: `put:${type}:${id}`,
+                registro: type,
+                idRiga: id,
+                partita: existing.partita,
+              });
+              if (!printedPutAuth.ok) return abort();
+              printedPutAuth.consumeDualApproval();
             }
 
             const mergedInput = { ...existing, ...payload };
@@ -3116,6 +3610,7 @@ export function createAppServer({
               );
             }
 
+            let pendingPutGiacenzaAudit = null;
             if (type === 'cdm') {
               const cdmGiacCheck = checkCdmRowUpdateAgainstGiacenza(
                 draftState.cdmRows,
@@ -3124,8 +3619,7 @@ export function createAppServer({
                 { excludeCdmRowId: id }
               );
               if (cdmGiacCheck.exceeds) {
-                const motivoForzatura = String(payload._motivoForzatura || '').trim();
-                if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+                if (!payload._forzaGiacenza) {
                   return abort(
                     sendJson(res, 409, {
                       ok: false,
@@ -3135,15 +3629,28 @@ export function createAppServer({
                     })
                   );
                 }
-                queueAudit({
+                const giacAuth = await authorizeForzaturaOperation({
+                  req,
+                  res,
+                  payload,
+                  rawMotivo: payload._motivoForzatura,
+                  scopeKey: `giacenza:put:cdm:${id}`,
+                  registro: 'cdm',
+                  idRiga: id,
+                  partita: valRes.normalized.partita,
+                });
+                if (!giacAuth.ok) return abort();
+                giacAuth.consumeDualApproval();
+                pendingPutGiacenzaAudit = {
                   utente: operatore,
                   azione: 'FORZATURA_GIACENZA',
                   registro: 'cdm',
                   idRiga: id,
                   partita: valRes.normalized.partita,
-                  motivo: motivoForzatura,
+                  motivo: giacAuth.motivo,
+                  identitaForzatura: giacAuth.identitaForzatura,
                   dettagli: cdmGiacCheck,
-                });
+                };
               }
             }
 
@@ -3155,8 +3662,7 @@ export function createAppServer({
                 { excludeCsmRowId: id }
               );
               if (giacCheck.exceeds) {
-                const motivoForzatura = String(payload._motivoForzatura || '').trim();
-                if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+                if (!payload._forzaGiacenza) {
                   return abort(
                     sendJson(res, 409, {
                       ok: false,
@@ -3166,15 +3672,28 @@ export function createAppServer({
                     })
                   );
                 }
-                queueAudit({
+                const giacAuth = await authorizeForzaturaOperation({
+                  req,
+                  res,
+                  payload,
+                  rawMotivo: payload._motivoForzatura,
+                  scopeKey: `giacenza:put:csm:${id}`,
+                  registro: 'csm',
+                  idRiga: id,
+                  partita: valRes.normalized.partita,
+                });
+                if (!giacAuth.ok) return abort();
+                giacAuth.consumeDualApproval();
+                pendingPutGiacenzaAudit = {
                   utente: operatore,
                   azione: 'FORZATURA_GIACENZA',
                   registro: 'csm',
                   idRiga: id,
                   partita: valRes.normalized.partita,
-                  motivo: motivoForzatura,
+                  motivo: giacAuth.motivo,
+                  identitaForzatura: giacAuth.identitaForzatura,
                   dettagli: giacCheck,
-                });
+                };
               }
             }
 
@@ -3202,24 +3721,29 @@ export function createAppServer({
             delete updated._motivoForzatura;
             delete updated._passwordForzatura;
             delete updated._motivoForzaturaStampata;
+            delete updated._forzaStampata;
+            delete updated._dualApprovalId;
             delete updated.expectedVersion;
             delete updated._operatore;
             delete updated.operatore;
 
             draftState[listKey][idx] = updated;
             syncCatalogsAndFlatArrays(draftState);
+            if (pendingPutGiacenzaAudit) {
+              queueAudit({
+                ...pendingPutGiacenzaAudit,
+                prima,
+                dopo: structuredClone(updated),
+              });
+            }
             queueAudit({
               utente: operatore,
               azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'MODIFICA_RIGA',
               registro: type,
               idRiga: id,
               partita: updated.partita,
-              motivo: prima.stampata
-                ? String(
-                    payload._motivoForzaturaStampata ||
-                      'Modifica con Forzatura su riga già stampata su registro ufficiale'
-                  ).trim()
-                : undefined,
+              motivo: printedPutAuth ? printedPutAuth.motivo : undefined,
+              ...(printedPutAuth ? { identitaForzatura: printedPutAuth.identitaForzatura } : {}),
               prima,
               dopo: structuredClone(updated),
             });
@@ -3270,19 +3794,30 @@ export function createAppServer({
             return abort(sendJson(res, 409, { error: 'Impossibile registrare vendite su una riga CDM annullata.' }));
           }
 
+          let printedSaleAuth = null;
           if (cdmRow.stampata === true) {
-            const forz = evaluateInlineForzatura(req, res, payload);
-            if (forz.responded) return abort();
-            if (!forz.allowed) {
+            if (!hasPrintedRowForzaturaAttempt(payload)) {
               return abort(
                 sendJson(res, 409, {
                   ok: false,
                   code: 'RIGA_STAMPATA_UFFICIALE',
                   error:
-                    'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per aggiornare gli scarichi di vendita diretta.',
+                    'La riga CDM risulta già stampata su registro ufficiale: autorizza la Forzatura per aggiornare gli scarichi di vendita diretta.',
                 })
               );
             }
+            printedSaleAuth = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload,
+              rawMotivo: payload._motivoForzaturaStampata ?? payload.motivo,
+              scopeKey: `vendite:add:${cdmId}`,
+              registro: 'cdm',
+              idRiga: cdmId,
+              partita: cdmRow.partita,
+            });
+            if (!printedSaleAuth.ok) return abort();
+            printedSaleAuth.consumeDualApproval();
           }
 
           const saleVal = validateVenditaDirettaPayload(payload, {
@@ -3301,6 +3836,7 @@ export function createAppServer({
             );
           }
 
+          let pendingSaleGiacenzaAudit = null;
           const giacCheck = checkCdmDirectSaleAgainstGiacenza(
             draftState.cdmRows,
             draftState.csmRows,
@@ -3308,8 +3844,7 @@ export function createAppServer({
             saleVal.sale.quantitaGrams
           );
           if (giacCheck.exceeds) {
-            const motivoForzatura = String(payload._motivoForzatura || '').trim();
-            if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+            if (!payload._forzaGiacenza) {
               return abort(
                 sendJson(res, 409, {
                   ok: false,
@@ -3319,15 +3854,28 @@ export function createAppServer({
                 })
               );
             }
-            queueAudit({
+            const saleGiacAuth = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload,
+              rawMotivo: payload._motivoForzatura,
+              scopeKey: `giacenza:vendita:${cdmId}`,
+              registro: 'cdm',
+              idRiga: cdmId,
+              partita: cdmRow.partita,
+            });
+            if (!saleGiacAuth.ok) return abort();
+            saleGiacAuth.consumeDualApproval();
+            pendingSaleGiacenzaAudit = {
               utente: operatore,
               azione: 'FORZATURA_GIACENZA',
               registro: 'cdm',
               idRiga: cdmRow.id,
               partita: cdmRow.partita,
-              motivo: motivoForzatura,
+              motivo: saleGiacAuth.motivo,
+              identitaForzatura: saleGiacAuth.identitaForzatura,
               dettagli: giacCheck,
-            });
+            };
           }
 
           const prima = structuredClone(cdmRow);
@@ -3362,13 +3910,23 @@ export function createAppServer({
             syncCatalogsAndFlatArrays(draftState);
           }
 
+          if (pendingSaleGiacenzaAudit) {
+            queueAudit({
+              ...pendingSaleGiacenzaAudit,
+              prima,
+              dopo: structuredClone(cdmRow),
+            });
+          }
           queueAudit({
             utente: operatore,
             azione: prima.stampata ? 'MODIFICA_FORZATA_STAMPATA' : 'VENDITA_DIRETTA_CDM',
             registro: 'cdm',
             idRiga: cdmRow.id,
             partita: cdmRow.partita,
-            motivo: `${newSale.tipoDoc === 'FATTURA' ? 'Fattura' : 'DdT'} n° ${newSale.numDoc} (${newSale.quantita} Kg)${newSale.destinatario ? ' -> ' + newSale.destinatario : ''}`,
+            motivo: printedSaleAuth
+              ? `${printedSaleAuth.motivo} — ${newSale.tipoDoc === 'FATTURA' ? 'Fattura' : 'DdT'} n° ${newSale.numDoc} (${newSale.quantita} Kg)`
+              : `${newSale.tipoDoc === 'FATTURA' ? 'Fattura' : 'DdT'} n° ${newSale.numDoc} (${newSale.quantita} Kg)${newSale.destinatario ? ' -> ' + newSale.destinatario : ''}`,
+            ...(printedSaleAuth ? { identitaForzatura: printedSaleAuth.identitaForzatura } : {}),
             prima,
             dopo: structuredClone(cdmRow),
           });
@@ -3412,19 +3970,30 @@ export function createAppServer({
             return abort();
           }
 
+          let printedDelSaleAuth = null;
           if (cdmRow.stampata === true) {
-            const forz = evaluateInlineForzatura(req, res, payload);
-            if (forz.responded) return abort();
-            if (!forz.allowed) {
+            if (!hasPrintedRowForzaturaAttempt(payload, { includeGenericMotivo: true })) {
               return abort(
                 sendJson(res, 409, {
                   ok: false,
                   code: 'RIGA_STAMPATA_UFFICIALE',
                   error:
-                    'La riga CDM risulta già stampata su registro ufficiale: inserisci la password di Forzatura per rimuovere uno scarico.',
+                    'La riga CDM risulta già stampata su registro ufficiale: autorizza la Forzatura per rimuovere uno scarico.',
                 })
               );
             }
+            printedDelSaleAuth = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload,
+              rawMotivo: payload._motivoForzaturaStampata ?? payload.motivo,
+              scopeKey: `vendite:del:${cdmId}:${saleId}`,
+              registro: 'cdm',
+              idRiga: cdmId,
+              partita: cdmRow.partita,
+            });
+            if (!printedDelSaleAuth.ok) return abort();
+            printedDelSaleAuth.consumeDualApproval();
           }
 
           if (!Array.isArray(cdmRow.venditeDirette)) cdmRow.venditeDirette = [];
@@ -3444,7 +4013,10 @@ export function createAppServer({
             registro: 'cdm',
             idRiga: cdmRow.id,
             partita: cdmRow.partita,
-            motivo: `Rimosso scarico ${removedSale.tipoDoc} ${removedSale.numDoc} (${removedSale.quantita} Kg)`,
+            motivo: printedDelSaleAuth
+              ? `${printedDelSaleAuth.motivo} — Rimosso scarico ${removedSale.tipoDoc} ${removedSale.numDoc} (${removedSale.quantita} Kg)`
+              : `Rimosso scarico ${removedSale.tipoDoc} ${removedSale.numDoc} (${removedSale.quantita} Kg)`,
+            ...(printedDelSaleAuth ? { identitaForzatura: printedDelSaleAuth.identitaForzatura } : {}),
             prima,
             dopo: structuredClone(cdmRow),
           });
@@ -3575,9 +4147,9 @@ export function createAppServer({
             draftState.csmRows,
             valRes.normalized
           );
+          let pendingTransferGiacenzaAudit = null;
           if (giacCheck.exceeds) {
-            const motivoForzatura = String(payload._motivoForzatura || '').trim();
-            if (!payload._forzaGiacenza || motivoForzatura.length < 3) {
+            if (!payload._forzaGiacenza) {
               return abort(
                 sendJson(res, 409, {
                   ok: false,
@@ -3587,14 +4159,32 @@ export function createAppServer({
                 })
               );
             }
-            queueAudit({
+            const trAuth = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload,
+              rawMotivo: payload._motivoForzatura,
+              scopeKey: `giacenza:transfer:${cdmId}`,
+              registro: 'csm',
+              idRiga: cdmId,
+              partita: valRes.normalized.partita,
+            });
+            if (!trAuth.ok) return abort();
+            trAuth.consumeDualApproval();
+            pendingTransferGiacenzaAudit = {
               utente: operatore,
               azione: 'FORZATURA_GIACENZA',
               registro: 'csm',
               partita: valRes.normalized.partita,
-              motivo: motivoForzatura,
+              motivo: trAuth.motivo,
+              identitaForzatura: trAuth.identitaForzatura,
+              prima: {
+                cdmId: cdmRow.id,
+                partitaCdm: cdmRow.partita,
+                disponibilePrimaGrams: giacCheck.disponibilePrimaGrams,
+              },
               dettagli: giacCheck,
-            });
+            };
           }
 
           registerOperatoreInList(draftState, operatore);
@@ -3620,6 +4210,13 @@ export function createAppServer({
 
           draftState.csmRows.push(csmRow);
           syncCatalogsAndFlatArrays(draftState);
+          if (pendingTransferGiacenzaAudit) {
+            queueAudit({
+              ...pendingTransferGiacenzaAudit,
+              idRiga: csmRow.id,
+              dopo: structuredClone(csmRow),
+            });
+          }
           queueAudit({
             utente: operatore,
             azione: 'TRASFERIMENTO_CSM',
@@ -4303,6 +4900,8 @@ export async function startServer({
   usersSaver = saveUsers,
   auditAppender = appendAuditEvent,
   auditRetryMs = 2000,
+  forzaturaClockFn = undefined,
+  forzaturaBackoffMs = undefined,
 } = {}) {
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -4368,6 +4967,8 @@ export async function startServer({
       usersSaver,
       auditAppender,
       auditRetryMs,
+      ...(forzaturaClockFn ? { forzaturaClockFn } : {}),
+      ...(forzaturaBackoffMs ? { forzaturaBackoffMs } : {}),
     });
     const server = useHttps
       ? applyServerTimeouts(

@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import net from 'net';
 import { DEFAULT_DATA_DIR, atomicWriteText, atomicWriteTextSync } from './store.mjs';
+import { normalizeForzaturaPolicyConfig } from './forzatura.mjs';
 
 /**
  * Vincolo inderogabile 1: il bollo CE nell'ovale è sempre e solo "UE IT/41 CDM".
@@ -77,6 +78,13 @@ export function createDefaultConfig() {
         abilitato: false,
         certPath: '',
         keyPath: '',
+      },
+    },
+    forzatura: {
+      ruoliAutorizzati: ['admin'],
+      doppioConsenso: {
+        abilitato: false,
+        minutiValidita: 10,
       },
     },
   };
@@ -226,6 +234,11 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     },
   };
 
+  const forzatura = normalizeForzaturaPolicyConfig(
+    input?.forzatura,
+    baseConfig?.forzatura || defaults.forzatura
+  );
+
   const config = {
     schemaVersion: 1,
     bolloCe: IMMUTABLE_BOLLO_CE, // Mai modificabile (Vincolo 1)
@@ -237,6 +250,7 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     veterinario,
     registri,
     rete,
+    forzatura,
   };
 
   return {

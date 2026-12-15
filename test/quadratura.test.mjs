@@ -7,6 +7,7 @@ import { computeQuadratura } from '../src/quadratura.mjs';
 import { createInitialData, loadStoreWithMeta, saveStore } from '../src/store.mjs';
 import { migrateStateObject } from '../src/migrate.mjs';
 import { startServer } from '../src/server.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-quad-test-'));
@@ -57,6 +58,8 @@ test('1.4 Superamento giacenza bloccato (409) salvo conferma esplicita registrat
     ];
     state.csmRows = [];
     await saveStore(state, tmpDir);
+    const UNLOCK_CRED = 'Sblocco-Quadratura-Test-2026!';
+    saveForzaturaUnlockPasswordSync(UNLOCK_CRED, { dataDir: tmpDir, updatedBy: 'Admin Test' });
 
     const { server, port } = await startServer({
       startPort: 14680,
@@ -95,7 +98,8 @@ test('1.4 Superamento giacenza bloccato (409) salvo conferma esplicita registrat
           quantitaIngresso: '500',
           caliMorie: '0',
           _forzaGiacenza: true,
-          _motivoForzatura: 'Scostamento bilancia di spedizione',
+          _passwordForzatura: UNLOCK_CRED,
+          _motivoForzatura: 'Scostamento bilancia di spedizione verificato',
         }),
       });
       assert.equal(resForce.status, 201);

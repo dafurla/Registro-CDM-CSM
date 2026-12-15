@@ -170,7 +170,7 @@ test('S7 RBAC sola_lettura (403 su forzatura/verify, backups/preview, ack-alert)
       const readForz = await fetch(`${base}/api/forzatura/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${readTok}` },
-        body: JSON.stringify({ password: 'CLAM' }),
+        body: JSON.stringify({ password: 'PasswordRead1!' }),
       });
       assert.equal(readForz.status, 403);
 
@@ -188,19 +188,19 @@ test('S7 RBAC sola_lettura (403 su forzatura/verify, backups/preview, ack-alert)
       });
       assert.equal(readAck.status, 403);
 
-      // 3) Rate-limit anti-forza bruta su /api/forzatura/verify: dopo 5 tentativi errati -> 429 con Retry-After
+      // 3) Rate-limit anti-forza bruta su /api/forzatura/verify (utente admin): dopo 5 tentativi errati -> 429 con Retry-After
       for (let i = 0; i < 5; i++) {
         const bad = await fetch(`${base}/api/forzatura/verify`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cdmTok}` },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
           body: JSON.stringify({ registro: 'cdm', password: `SBAGLIATA_${i}` }),
         });
         assert.equal(bad.status, 403);
       }
       const locked = await fetch(`${base}/api/forzatura/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cdmTok}` },
-        body: JSON.stringify({ registro: 'cdm', password: 'CLAM' }),
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+        body: JSON.stringify({ registro: 'cdm', password: 'PasswordAdmin1!' }),
       });
       assert.equal(locked.status, 429);
       assert.ok(Number(locked.headers.get('retry-after')) >= 1);
