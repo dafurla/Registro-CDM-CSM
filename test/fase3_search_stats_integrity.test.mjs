@@ -18,6 +18,7 @@ import { computeStatistics, generateStatsSvg } from '../src/stats.mjs';
 import { computeQuadratura } from '../src/quadratura.mjs';
 import { runIntegrityCheck } from '../src/integrity.mjs';
 import { generateRegisterPdf } from '../src/pdfEngine.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-fase3-test-'));
@@ -440,6 +441,13 @@ test('3.4 Riepiloghi e Statistiche: esclusione annullate, SVG/PDF/CSV e coincide
 test('3.7 Stato del sistema, Verifica integrità (archivio ↔ audit.log) e Ripristino guidato con anteprima e backup preventivo', async () => {
   const tmpDir = makeTempDir();
   try {
+    const { state: init } = loadStoreWithMeta(tmpDir);
+    init.cdmRows = [];
+    init.csmRows = [];
+    await saveStore(init, tmpDir);
+    const UNLOCK_PWD = 'Sblocco-Ripristino-Test-2026!';
+    saveForzaturaUnlockPasswordSync(UNLOCK_PWD, { dataDir: tmpDir, updatedBy: 'Admin Test' });
+
     const { server, port } = await startServer({ startPort: 14840, maxPort: 14850, dataDir: tmpDir, quiet: true });
     try {
       // 1) Crea una riga tramite API così viene salvata sia in archivio sia in audit.log
@@ -455,6 +463,15 @@ test('3.7 Stato del sistema, Verifica integrità (archivio ↔ audit.log) e Ripr
         }),
       });
       assert.equal(createRes.status, 201);
+      const created050 = (await createRes.json()).row;
+      // Forza rigenerazione dello snapshot giornaliero con la riga 050/26 appena creata
+      fs.rmSync(path.join(tmpDir, 'backup'), { recursive: true, force: true });
+      const touchRes = await fetch(`http://127.0.0.1:${port}/api/rows/cdm/${created050.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Paolo' },
+        body: JSON.stringify({ expectedVersion: created050.rowVersion, note: 'Controllo integrità' }),
+      });
+      assert.equal(touchRes.status, 200);
 
       // 2) Verifica Stato Sistema e Verifica Integrità su archivio sano -> ok: true
       const verRes = await fetch(`http://127.0.0.1:${port}/api/system/verify-integrity`, { method: 'POST' });
@@ -508,11 +525,15 @@ test('3.7 Stato del sistema, Verifica integrità (archivio ↔ audit.log) e Ripr
       });
       assert.equal(unconfRes.status, 400);
 
-      // Conferma esplicita -> crea pre_ripristino_*.json e scrive RIPRISTINO_BACKUP in audit.log
+      // Conferma esplicita + credenziale amministrativa -> crea pre_ripristino_*.json e scrive RIPRISTINO_BACKUP in audit.log
       const confRes = await fetch(`http://127.0.0.1:${port}/api/restore-backup`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Paolo' },
-        body: JSON.stringify({ backupFileName: targetBk, confirmed: true }),
+        body: JSON.stringify({
+          backupFileName: targetBk,
+          confirmed: true,
+          _passwordForzatura: UNLOCK_PWD,
+        }),
       });
       assert.equal(confRes.status, 200);
       const confOut = await confRes.json();

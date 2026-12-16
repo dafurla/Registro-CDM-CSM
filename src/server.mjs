@@ -27,7 +27,15 @@ import {
   formatDestinatarioDisplay,
 } from './store.mjs';
 import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from './migrate.mjs';
-import { appendAuditEvent, readAuditEvents } from './audit.mjs';
+import {
+  appendAuditEvent,
+  readAuditEvents,
+  ensureAuditChainSealedSync,
+  verifyAuditChain,
+  sha256Hex,
+  canonicalJsonStringify,
+  buildStateRowDigestMap,
+} from './audit.mjs';
 import {
   EDITABLE_ROW_FIELDS,
   validateAndNormalizeRow,
@@ -53,7 +61,12 @@ import {
   buildPartitaHistory,
 } from './search.mjs';
 import { computeStatistics, generateStatsSvg } from './stats.mjs';
-import { runIntegrityCheck, getSystemStatusInfo, buildBackupPreview } from './integrity.mjs';
+import {
+  runIntegrityCheck,
+  getSystemStatusInfo,
+  buildBackupPreview,
+  findPrintedRowsAffectedByRestore,
+} from './integrity.mjs';
 import {
   loadConfigSync,
   saveConfig,
@@ -1305,11 +1318,25 @@ export function createAppServer({
   if (!initialLoad.readOnlyCorrupt) {
     ensureVolumesAndRowLinks(state, appConfig);
   }
+  ensureAuditChainSealedSync(dataDir, initialLoad.readOnlyCorrupt ? null : state);
   let systemAlert = initialLoad.systemAlert;
   let readOnlyCorrupt = initialLoad.readOnlyCorrupt;
   let activePort = null;
   let activeHost = '127.0.0.1';
   let lastIntegrityReport = null;
+
+  const startupChainPromise = verifyAuditChain(dataDir)
+    .then((chain) => {
+      if (!chain.ok && !systemAlert) {
+        systemAlert = {
+          level: 'error',
+          code: chain.truncated ? 'AUDIT_TRUNCATED' : 'AUDIT_CHAIN_BROKEN',
+          message: chain.errors[0] || 'Rilevata anomalia o troncamento nella catena crittografica di data/audit.log.',
+        };
+      }
+      return chain;
+    })
+    .catch(() => null);
 
   // A3: Coda di retry in memoria per eventi audit post-commit non scritti + segnalazione systemAlert
   const pendingAuditQueue = [];
@@ -2640,11 +2667,23 @@ export function createAppServer({
         const registro = urlObj.searchParams.get('registro') || '';
         const idRiga = urlObj.searchParams.get('idRiga') || '';
         const events = await readAuditEvents(dataDir, { limit, registro, idRiga });
-        return sendJson(res, 200, { ok: true, events });
+        if (events.integrity && !events.integrity.ok && !systemAlert) {
+          systemAlert = {
+            level: 'error',
+            code: events.integrity.truncated ? 'AUDIT_TRUNCATED' : 'AUDIT_CHAIN_BROKEN',
+            message: events.integrity.errors[0] || 'Anomalia rilevata nella catena di hash di audit.log.',
+          };
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          events,
+          auditIntegrity: events.integrity || { ok: true, errors: [] },
+        });
       }
 
       // API: Get complete state + metadata + quadratura live + config + volumi
       if (req.method === 'GET' && pathname === '/api/state') {
+        await startupChainPromise;
         ensureVolumesAndRowLinks(state, appConfig);
         return sendJson(res, 200, {
           ...state,
@@ -2777,7 +2816,7 @@ export function createAppServer({
         }
 
         try {
-          const preview = buildBackupPreview(parsedArchive, sourceName);
+          const preview = buildBackupPreview(parsedArchive, sourceName, state);
           return sendJson(res, 200, { ok: true, preview });
         } catch (err) {
           return sendJson(res, 400, { error: err.message });
@@ -2796,12 +2835,13 @@ export function createAppServer({
         return sendJson(res, 200, { ok: true, systemAlert });
       }
 
-      // API: Ripristino esplicito / guidato da backup JSON (da data/backup/ o file caricato, 3.7)
+      // API: Ripristino esplicito / guidato da backup JSON (da data/backup/ o file caricato, 3.7 + M3)
       if (req.method === 'POST' && pathname === '/api/restore-backup') {
         if (!requireAccess(req, res, 'admin').ok) return;
         const bodyObj = await readJsonObject(req, { maxBytes: MAX_ARCHIVE_BODY_BYTES });
 
         let archiveSourceObj = bodyObj;
+        let rawArchiveTextForHash = null;
         let sourceName = 'File caricato';
 
         if (
@@ -2820,13 +2860,15 @@ export function createAppServer({
               return sendJson(res, 404, { error: `Backup "${safeName}" non trovato.` });
             }
             try {
-              archiveSourceObj = safeJsonParse(await fs.promises.readFile(fullPath, 'utf8'));
+              rawArchiveTextForHash = await fs.promises.readFile(fullPath, 'utf8');
+              archiveSourceObj = safeJsonParse(rawArchiveTextForHash);
               sourceName = safeName;
             } catch {
               return sendJson(res, 400, { error: `Backup "${safeName}" danneggiato o non valido.` });
             }
           } else {
             try {
+              rawArchiveTextForHash = bodyObj.rawJson;
               archiveSourceObj = safeJsonParse(bodyObj.rawJson);
               sourceName = bodyObj.sourceName || 'File JSON esterno';
             } catch {
@@ -2841,15 +2883,64 @@ export function createAppServer({
             throw new Error('Struttura JSON non valida');
           }
           imported = migrateStateObject(normalizeStoreShape(archiveSourceObj), appConfig);
+          ensureVolumesAndRowLinks(imported, appConfig);
         } catch (parseErr) {
           return sendJson(res, 400, { error: `File di backup non valido: ${parseErr.message}` });
         }
+
+        const archiveSha256 = sha256Hex(
+          rawArchiveTextForHash !== null
+            ? rawArchiveTextForHash
+            : canonicalJsonStringify(archiveSourceObj)
+        );
+
         const operatore = resolveOperatore(req, bodyObj) || 'Operatore';
         let preRestoreBackupFile = null;
         let tempCorruptCopyPath = null;
         return await commitMutation(
           { touchState: true },
-          async ({ draftState, queueAudit }) => {
+          async ({ draftState, queueAudit, abort }) => {
+            const affectedPrinted = findPrintedRowsAffectedByRestore(draftState, imported);
+            const altersPrinted = affectedPrinted.length > 0;
+            const rawRestoreMotivo =
+              bodyObj._motivoForzaturaStampata ?? bodyObj._motivoForzatura ?? bodyObj.motivo;
+            const explicitForcePrinted = Boolean(
+              bodyObj._forzaStampata ||
+                bodyObj._forzaRimozioneStampate ||
+                (rawRestoreMotivo !== undefined && String(rawRestoreMotivo).trim() !== '')
+            );
+
+            // 1) Sempre obbligatoria la riautenticazione admin / credenziale A5 per ripristinare un backup
+            const reauthRes = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload: bodyObj,
+              rawMotivo: rawRestoreMotivo,
+              requireMotivo: altersPrinted && explicitForcePrinted,
+              scopeKey: `restore:${sourceName}:${archiveSha256.slice(0, 16)}`,
+            });
+            if (!reauthRes.ok) return abort();
+
+            // 2) Se il ripristino rimuove o modifica righe già stampate su registro ufficiale, serve forzatura esplicita con motivo >= 15 car.
+            if (altersPrinted && !explicitForcePrinted) {
+              return abort(
+                sendJson(res, 409, {
+                  ok: false,
+                  code: 'RIPRISTINO_ALTERA_RIGHE_STAMPATE',
+                  affectedPrintedRows: affectedPrinted,
+                  error: `Il backup selezionato rimuove o modifica ${affectedPrinted.length} righe già stampate sul registro ufficiale: conferma esplicitamente la forzatura inserendo una motivazione dettagliata (almeno 15 caratteri).`,
+                })
+              );
+            }
+            reauthRes.consumeDualApproval();
+
+            const prevIds = new Set([
+              ...(draftState.cdmRows || []).map((r) => r.id).filter(Boolean),
+              ...(draftState.csmRows || []).map((r) => r.id).filter(Boolean),
+            ]);
+            const prevCdmCount = (draftState.cdmRows || []).length;
+            const prevCsmCount = (draftState.csmRows || []).length;
+
             const dbFile = path.join(dataDir, 'archivio_clam.json');
             if (readOnlyCorrupt && fs.existsSync(dbFile)) {
               tempCorruptCopyPath = path.join(dataDir, `archivio_clam.corrotto_${Date.now()}.json`);
@@ -2865,22 +2956,43 @@ export function createAppServer({
             Object.assign(draftState, imported);
             syncCatalogsAndFlatArrays(draftState);
 
+            const nextIds = new Set([
+              ...(draftState.cdmRows || []).map((r) => r.id).filter(Boolean),
+              ...(draftState.csmRows || []).map((r) => r.id).filter(Boolean),
+            ]);
+            const addedRowIds = [...nextIds].filter((idVal) => !prevIds.has(idVal));
+            const removedRowIds = [...prevIds].filter((idVal) => !nextIds.has(idVal));
+
             queueAudit({
               utente: operatore,
               azione: 'RIPRISTINO_BACKUP',
-              motivo: `Ripristino guidato da "${sourceName}"`,
+              motivo: altersPrinted
+                ? reauthRes.motivo
+                : String(rawRestoreMotivo || `Ripristino guidato da "${sourceName}"`).trim(),
+              identitaForzatura: reauthRes.identitaForzatura,
               dettagli: {
                 sourceName,
+                archiveSha256,
                 preRestoreBackupFile,
+                prevCdmCount,
+                prevCsmCount,
                 cdmCount: draftState.cdmRows.length,
                 csmCount: draftState.csmRows.length,
+                addedRowIds,
+                removedRowIds,
+                affectedPrintedRowsCount: affectedPrinted.length,
+                restoredRowDigests: buildStateRowDigestMap(draftState),
               },
             });
 
             return {
               afterCommit: () => {
                 readOnlyCorrupt = false;
-                if (systemAlert?.code !== 'AUDIT_WRITE_FAILED') {
+                if (
+                  systemAlert?.code !== 'AUDIT_WRITE_FAILED' &&
+                  systemAlert?.code !== 'AUDIT_TRUNCATED' &&
+                  systemAlert?.code !== 'AUDIT_CHAIN_BROKEN'
+                ) {
                   systemAlert = null;
                 }
               },
@@ -2888,7 +3000,10 @@ export function createAppServer({
                 sendJson(res, 200, {
                   ok: true,
                   sourceName,
+                  archiveSha256,
                   preRestoreBackupFile,
+                  addedRowIds,
+                  removedRowIds,
                   state: committedState,
                   systemAlert,
                   readOnlyCorrupt,
@@ -4662,6 +4777,8 @@ export function createAppServer({
               partita: row.partita,
               pagina,
               rigaFoglio,
+              rowVersion: row.rowVersion,
+              dopo: structuredClone(row),
             });
           }
 
@@ -4682,7 +4799,12 @@ export function createAppServer({
               sendJson(res, 200, {
                 ok: true,
                 markedCount: markedRows.length,
-                markedRows,
+                markedRows: markedRows.map(({ id: mId, partita: mPart, pagina: mPag, rigaFoglio: mRig }) => ({
+                  id: mId,
+                  partita: mPart,
+                  pagina: mPag,
+                  rigaFoglio: mRig,
+                })),
                 rows: committedState[listKey],
               }),
           };

@@ -2528,8 +2528,25 @@ async function requestBackupPreview(payload) {
       <div><strong>Righe CSM nel backup:</strong><br/><strong>${p.csmTotal}</strong> totali (${p.csmActive} attive, ${p.csmCancelled} annullate)</div>
     </div>
     <p class="muted" style="margin:0 0 10px;color:#78350f;">
-      ⚠️ Confermando il ripristino, lo stato attuale verrà prima salvato in automatico in <code>data/backup/pre_ripristino_*.json</code> e l'operazione verrà tracciata nel registro di Audit.
+      ⚠️ Confermando il ripristino, lo stato attuale verrà prima salvato in automatico in <code>data/backup/pre_ripristino_*.json</code> e l'operazione verrà tracciata con hash SHA-256 nel registro di Audit.
     </p>
+    ${
+      p.affectedPrintedRowsCount > 0
+        ? `<div class="field-msg error" style="margin-bottom:8px;">
+            🚨 <strong>Attenzione:</strong> questo backup rimuove o modifica <strong>${p.affectedPrintedRowsCount}</strong> righe già stampate sul registro ufficiale. È obbligatoria una motivazione dettagliata di forzatura (almeno 15 caratteri).
+           </div>`
+        : ''
+    }
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-bottom:10px;">
+      <div class="field-group">
+        <label for="restoreReauthPassword">Credenziale Amministratore / Sblocco *</label>
+        <input type="password" id="restoreReauthPassword" autocomplete="off" placeholder="Inserisci password per autorizzare il ripristino..." />
+      </div>
+      <div class="field-group ${p.affectedPrintedRowsCount > 0 ? '' : 'hidden'}" id="restoreForceMotivoGroup">
+        <label for="restoreForceMotivo">Motivo forzatura righe stampate (min. 15 car.) *</label>
+        <input type="text" id="restoreForceMotivo" minlength="15" placeholder="Motivazione obbligatoria per modifica/rimozione righe stampate..." />
+      </div>
+    </div>
     <div style="display:flex;gap:8px;justify-content:flex-end;">
       <button type="button" class="btn btn-sm btn-ghost" id="btnCancelGuidedRestore">Annulla</button>
       <button type="button" class="btn btn-sm btn-danger-solid" id="btnConfirmGuidedRestore">
@@ -2548,12 +2565,31 @@ async function requestBackupPreview(payload) {
     if (!pendingGuidedBackup) return;
     const operatore = ensureOperatoreOrAsk();
     if (!operatore) return;
+    const pwd = document.getElementById('restoreReauthPassword')?.value || '';
+    const mot = (document.getElementById('restoreForceMotivo')?.value || '').trim();
+    if (!pwd) {
+      showToast('⚠️ Inserisci la credenziale amministrativa per autorizzare il ripristino.');
+      return;
+    }
     const restoreRes = await fetch('/api/restore-backup', {
       method: 'POST',
       headers: apiHeaders(),
-      body: JSON.stringify({ ...pendingGuidedBackup, confirmed: true, operatore }),
+      body: JSON.stringify({
+        ...pendingGuidedBackup,
+        confirmed: true,
+        operatore,
+        _passwordForzatura: pwd,
+        ...(p.affectedPrintedRowsCount > 0 || mot
+          ? { _forzaStampata: true, _motivoForzatura: mot }
+          : {}),
+      }),
     });
     const restoreOut = await restoreRes.json();
+    if (restoreRes.status === 409 && restoreOut.code === 'RIPRISTINO_ALTERA_RIGHE_STAMPATE') {
+      document.getElementById('restoreForceMotivoGroup')?.classList.remove('hidden');
+      showToast(`⚠️ ${restoreOut.error}`);
+      return;
+    }
     if (!restoreRes.ok || !restoreOut.ok) {
       showToast(`⚠️ ${restoreOut.error || 'Errore durante il ripristino'}`);
       return;
