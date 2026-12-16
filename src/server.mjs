@@ -439,15 +439,34 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function escapeCsvCell(val) {
-  const s = val === null || val === undefined ? '' : String(val);
+export function csvNumericCell(formattedNumberText) {
+  return {
+    __csvNumeric: true,
+    text: formattedNumberText === null || formattedNumberText === undefined ? '' : String(formattedNumberText),
+  };
+}
+
+export function escapeCsvCell(val) {
+  let s;
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    s = String(val);
+  } else if (val && typeof val === 'object' && val.__csvNumeric === true) {
+    s = val.text;
+  } else {
+    s = val === null || val === undefined ? '' : String(val);
+    // Neutralizza formule/comandi per Excel/Calc (=, +, -, @, TAB, CR) sulle celle di testo,
+    // lasciando invariati i segnaposto singoli "-" / "—" ("nessun valore").
+    if (s.length > 0 && s !== '-' && s !== '—' && /^[=+\-@\t\r]/.test(s)) {
+      s = `'${s}`;
+    }
+  }
   if (s.includes(';') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
 }
 
-function buildRegisterCsv(type, rows, filterLabel = '') {
+export function buildRegisterCsv(type, rows, filterLabel = '') {
   const cols = REGISTER_GEOMETRY[type].columns;
   const extraCdmHeaders =
     type === 'cdm'
@@ -477,7 +496,7 @@ function buildRegisterCsv(type, rows, filterLabel = '') {
         const gKey = `${c.key}Grams`;
         if (Number.isInteger(r[gKey])) {
           if (r[c.key] === '' && r[gKey] === 0) return '';
-          return formatGramsToIt(r[gKey], { thousandsSep: false });
+          return csvNumericCell(formatGramsToIt(r[gKey], { thousandsSep: false }));
         }
       }
       return raw ?? '';
@@ -486,12 +505,19 @@ function buildRegisterCsv(type, rows, filterLabel = '') {
       const salesSummary = getRowCdmVenditeDiretteList(r)
         .map((v) => `${v.docLabel}${v.destinatario ? ' -> ' + v.destinatario : ''} (${formatGramsToIt(v.quantitaGrams, { thousandsSep: false })} Kg)`)
         .join(' | ');
+      const rawTemp = r.temperaturaAcqua !== undefined && r.temperaturaAcqua !== null ? String(r.temperaturaAcqua).trim() : '';
+      const tempCell =
+        rawTemp === ''
+          ? ''
+          : /^-?\d+(?:[.,]\d+)?$/.test(rawTemp)
+            ? csvNumericCell(rawTemp.replace('.', ','))
+            : rawTemp;
       baseCells.push(
         r.zonaProduzione || '',
         r.classeSanitaria || '',
         r.dataOraInizioDep ? r.dataOraInizioDep.replace('T', ' ') : '',
         r.dataOraFineDep ? r.dataOraFineDep.replace('T', ' ') : '',
-        r.temperaturaAcqua ? String(r.temperaturaAcqua).replace('.', ',') : '',
+        tempCell,
         salesSummary
       );
     }
@@ -591,10 +617,10 @@ function buildQuadraturaCsv(report, filterLabel = '') {
         p.partita,
         formatDateIt(p.data, false),
         p.specie,
-        formatGramsToIt(p.uscitaNettaGrams, { thousandsSep: false }),
-        formatGramsToIt(p.vendutoDirettoGrams || 0, { thousandsSep: false }),
-        formatGramsToIt(p.speditoCsmGrams, { thousandsSep: false }),
-        formatGramsToIt(p.giacenzaGrams, { thousandsSep: false }),
+        csvNumericCell(formatGramsToIt(p.uscitaNettaGrams, { thousandsSep: false })),
+        csvNumericCell(formatGramsToIt(p.vendutoDirettoGrams || 0, { thousandsSep: false })),
+        csvNumericCell(formatGramsToIt(p.speditoCsmGrams, { thousandsSep: false })),
+        csvNumericCell(formatGramsToIt(p.giacenzaGrams, { thousandsSep: false })),
         refs || '—',
         p.giorniTrascorsi,
         statoLabels[p.statoQuadratura] || p.statoQuadratura,
@@ -613,7 +639,7 @@ function buildQuadraturaCsv(report, filterLabel = '') {
         info.specie,
         '',
         '',
-        formatGramsToIt(info.quantitaGrams, { thousandsSep: false }),
+        csvNumericCell(formatGramsToIt(info.quantitaGrams, { thousandsSep: false })),
         '',
         '',
         '',
@@ -629,7 +655,7 @@ function buildQuadraturaCsv(report, filterLabel = '') {
 }
 
 function buildStatsCsv(stats, filterLabel = '') {
-  const fmtKg = (g) => formatGramsToIt(g || 0, { thousandsSep: false });
+  const fmtKg = (g) => csvNumericCell(formatGramsToIt(g || 0, { thousandsSep: false }));
   const rows = [];
   rows.push(
     [
