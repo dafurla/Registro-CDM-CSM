@@ -528,6 +528,42 @@ export async function createPreMigrationBackup(dataDir = DEFAULT_DATA_DIR, label
   return target;
 }
 
+function parseBackupFilenameOrder(name) {
+  // Tier 2: snapshot automatici giornalieri / intraday (archivio_clam_YYYY-MM-DD[_HHMMSS].json)
+  const autoMatch = /^archivio_clam_(\d{4})-(\d{2})-(\d{2})(?:_(\d{2})(\d{2})(\d{2}))?\.json$/i.exec(name);
+  if (autoMatch) {
+    const [, y, m, d, hh, mm, ss] = autoMatch;
+    const isIntraday = hh !== undefined;
+    const dateKey = new Date(
+      Number(y),
+      Number(m) - 1,
+      Number(d),
+      isIntraday ? Number(hh) : 0,
+      isIntraday ? Number(mm) : 0,
+      isIntraday ? Number(ss) : 0
+    ).getTime();
+    return { tier: 2, dateKey, intradayRank: isIntraday ? 1 : 0 };
+  }
+
+  // Tier 1: backup pre-operazione o nominati con data incorporata (YYYY-MM-DD[_HHMMSS])
+  const embeddedMatch = /(\d{4})-(\d{2})-(\d{2})(?:_(\d{2})(\d{2})(\d{2}))?/.exec(name);
+  if (embeddedMatch) {
+    const [, y, m, d, hh, mm, ss] = embeddedMatch;
+    const hasTime = hh !== undefined;
+    const dateKey = new Date(
+      Number(y),
+      Number(m) - 1,
+      Number(d),
+      hasTime ? Number(hh) : 0,
+      hasTime ? Number(mm) : 0,
+      hasTime ? Number(ss) : 0
+    ).getTime();
+    return { tier: 1, dateKey, intradayRank: hasTime ? 1 : 0 };
+  }
+
+  return { tier: 0, dateKey: 0, intradayRank: 0 };
+}
+
 function findLatestValidBackupSync(dataDir) {
   const backupDir = path.join(dataDir, 'backup');
   if (!fs.existsSync(backupDir)) return null;
@@ -537,10 +573,17 @@ function findLatestValidBackupSync(dataDir) {
     .map((name) => {
       const fullPath = path.join(backupDir, name);
       const stat = fs.statSync(fullPath);
-      return { name, fullPath, mtimeMs: stat.mtimeMs };
+      const parsedOrder = parseBackupFilenameOrder(name);
+      return { name, fullPath, mtimeMs: stat.mtimeMs, ...parsedOrder };
     })
-    // Ordina dal più recente al più vecchio (a parità di mtime, ordine alfabetico decrescente)
-    .sort((a, b) => (b.mtimeMs !== a.mtimeMs ? b.mtimeMs - a.mtimeMs : b.name.localeCompare(a.name)));
+    // M3b: preferisce i backup giornalieri/intraday ordinati per data/ora nel nome file rispetto al solo mtime
+    .sort((a, b) => {
+      if (b.tier !== a.tier) return b.tier - a.tier;
+      if (b.dateKey !== a.dateKey) return b.dateKey - a.dateKey;
+      if (b.intradayRank !== a.intradayRank) return b.intradayRank - a.intradayRank;
+      if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
+      return b.name.localeCompare(a.name);
+    });
 
   for (const candidate of files) {
     try {
@@ -552,6 +595,90 @@ function findLatestValidBackupSync(dataDir) {
     }
   }
   return null;
+}
+
+const AUDIT_ROW_UPSET_ACTIONS = new Set([
+  'CREAZIONE_RIGA',
+  'RETTIFICA_RIGA',
+  'MODIFICA_RIGA',
+  'MODIFICA_FORZATA_STAMPATA',
+  'ANNULLAMENTO_RIGA',
+  'VENDITA_DIRETTA_CDM',
+  'RIMOZIONE_VENDITA_DIRETTA_CDM',
+]);
+
+function estimatePreCorruptionStateFromAuditSync(dataDir) {
+  if (!fs.existsSync(dataDir)) {
+    return { hasHistory: false, cdmIds: new Set(), csmIds: new Set(), lastTimestampMs: 0 };
+  }
+  const entries = fs.readdirSync(dataDir);
+  const segs = entries
+    .filter((f) => /^audit\.seg\.\d{6}\.log$/.test(f))
+    .sort((a, b) => a.localeCompare(b));
+  if (entries.includes('audit.log')) segs.push('audit.log');
+
+  const cdmIds = new Set();
+  const csmIds = new Set();
+  let hasHistory = false;
+  let lastTimestampMs = 0;
+
+  for (const seg of segs) {
+    let raw = '';
+    try {
+      raw = fs.readFileSync(path.join(dataDir, seg), 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (ev.timestamp) {
+        const tsMs = Date.parse(ev.timestamp);
+        if (Number.isFinite(tsMs) && tsMs > lastTimestampMs) lastTimestampMs = tsMs;
+      }
+      if (ev.azione === 'ANCORA_CATENA' && ev.dettagli?.baselineRowDigests) {
+        hasHistory = true;
+        for (const [id, dig] of Object.entries(ev.dettagli.baselineRowDigests)) {
+          if (dig?.registro === 'csm') csmIds.add(id);
+          else cdmIds.add(id);
+        }
+      } else if (AUDIT_ROW_UPSET_ACTIONS.has(ev.azione) && ev.idRiga) {
+        hasHistory = true;
+        if (ev.registro === 'csm') csmIds.add(ev.idRiga);
+        else cdmIds.add(ev.idRiga);
+      } else if (ev.azione === 'TRASFERIMENTO_CSM' && ev.idRiga) {
+        hasHistory = true;
+        csmIds.add(ev.idRiga);
+        if (ev.dettagli?.cdmId) cdmIds.add(ev.dettagli.cdmId);
+      } else if (
+        (ev.azione === 'ELIMINAZIONE_RIGA' || ev.azione === 'ELIMINAZIONE_FORZATA_STAMPATA') &&
+        ev.idRiga
+      ) {
+        hasHistory = true;
+        cdmIds.delete(ev.idRiga);
+        csmIds.delete(ev.idRiga);
+      } else if (
+        (ev.azione === 'RIPRISTINO_BACKUP' || ev.azione === 'RIPRISTINO_AUTOMATICO_AVVIO') &&
+        ev.dettagli?.restoredRowDigests
+      ) {
+        hasHistory = true;
+        cdmIds.clear();
+        csmIds.clear();
+        for (const [id, dig] of Object.entries(ev.dettagli.restoredRowDigests)) {
+          if (dig?.registro === 'csm') csmIds.add(id);
+          else cdmIds.add(id);
+        }
+      }
+    }
+  }
+
+  return { hasHistory, cdmIds, csmIds, lastTimestampMs };
 }
 
 /**
@@ -575,6 +702,11 @@ export function loadStoreWithMeta(dataDir = DEFAULT_DATA_DIR) {
     return { state: parsed, systemAlert: null, readOnlyCorrupt: false };
   } catch (err) {
     const ts = formatLocalTimestampCompact(new Date());
+    let corruptMtimeMs = 0;
+    try {
+      corruptMtimeMs = fs.statSync(dbFile).mtimeMs;
+    } catch {}
+    const auditEstimate = estimatePreCorruptionStateFromAuditSync(dataDir);
     const validBackup = findLatestValidBackupSync(dataDir);
 
     if (validBackup) {
@@ -589,11 +721,52 @@ export function loadStoreWithMeta(dataDir = DEFAULT_DATA_DIR) {
       fs.renameSync(dbFile, corruptCopyPath);
       atomicWriteTextSync(dbFile, JSON.stringify(validBackup.parsed, null, 2) + '\n');
 
+      const cdmRowsAfter = validBackup.parsed.cdmRows.length;
+      const csmRowsAfter = validBackup.parsed.csmRows.length;
+      const rowsAfter = cdmRowsAfter + csmRowsAfter;
+      const cdmRowsBefore = auditEstimate.hasHistory ? auditEstimate.cdmIds.size : null;
+      const csmRowsBefore = auditEstimate.hasHistory ? auditEstimate.csmIds.size : null;
+      const rowsBefore = auditEstimate.hasHistory ? cdmRowsBefore + csmRowsBefore : null;
+
+      let estimatedRowsLost = null;
+      if (auditEstimate.hasHistory) {
+        const restoredIds = new Set(
+          [...validBackup.parsed.cdmRows, ...validBackup.parsed.csmRows]
+            .filter((r) => r?.id)
+            .map((r) => r.id)
+        );
+        let missingFromAudit = 0;
+        for (const id of auditEstimate.cdmIds) {
+          if (!restoredIds.has(id)) missingFromAudit += 1;
+        }
+        for (const id of auditEstimate.csmIds) {
+          if (!restoredIds.has(id)) missingFromAudit += 1;
+        }
+        estimatedRowsLost = Math.max(missingFromAudit, Math.max(0, (rowsBefore ?? 0) - rowsAfter));
+      }
+
+      const parsedBackupUpdatedMs = validBackup.parsed.updatedAt
+        ? Date.parse(validBackup.parsed.updatedAt)
+        : NaN;
+      const backupRefMs = Number.isFinite(parsedBackupUpdatedMs)
+        ? parsedBackupUpdatedMs
+        : validBackup.dateKey || validBackup.mtimeMs;
+      const latestRefMs = Math.max(auditEstimate.lastTimestampMs || 0, corruptMtimeMs || 0, Date.now());
+      const estimatedHoursLost =
+        Number.isFinite(backupRefMs) && backupRefMs > 0 && latestRefMs > backupRefMs
+          ? Math.round(((latestRefMs - backupRefMs) / 3600000) * 10) / 10
+          : 0;
+
+      const lossSummary =
+        estimatedRowsLost !== null
+          ? `Righe ripristinate: ${rowsAfter} (registrate prima del guasto: ${rowsBefore}; perdita potenziale: ~${estimatedHoursLost} ore, ${estimatedRowsLost} righe).`
+          : `Righe ripristinate: ${rowsAfter} (perdita temporale potenziale: ~${estimatedHoursLost} ore).`;
+
       const alertMsg =
         `Attenzione: all'avvio il file archivio_clam.json risultava danneggiato ` +
         `(conservato intatto in "${corruptCopyName}"). ` +
         `È stato ripristinato automaticamente l'ultimo backup valido ("${validBackup.name}"). ` +
-        `Controlla le ultime registrazioni inserite.`;
+        `${lossSummary} Controlla e reinserisci eventuali ultime registrazioni mancanti.`;
       console.warn(`[RIPRISTINO ARCHIVIO] ${alertMsg}`);
 
       return {
@@ -605,6 +778,14 @@ export function loadStoreWithMeta(dataDir = DEFAULT_DATA_DIR) {
           message: alertMsg,
           restoredFrom: validBackup.name,
           corruptedSavedAs: corruptCopyName,
+          rowsBefore,
+          rowsAfter,
+          cdmRowsBefore,
+          csmRowsBefore,
+          cdmRowsAfter,
+          csmRowsAfter,
+          estimatedRowsLost,
+          estimatedHoursLost,
           timestamp: new Date().toISOString(),
         },
       };

@@ -25,10 +25,12 @@ import {
   normalizeStoreShape,
   syncCatalogsAndFlatArrays,
   formatDestinatarioDisplay,
+  atomicWriteTextSync,
 } from './store.mjs';
 import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from './migrate.mjs';
 import {
   appendAuditEvent,
+  appendAuditEventSync,
   readAuditEvents,
   ensureAuditChainSealedSync,
   verifyAuditChain,
@@ -1320,6 +1322,46 @@ export function createAppServer({
   }
   ensureAuditChainSealedSync(dataDir, initialLoad.readOnlyCorrupt ? null : state);
   let systemAlert = initialLoad.systemAlert;
+  if (systemAlert?.code === 'CORRUPT_RESTORED' && !initialLoad.readOnlyCorrupt) {
+    // M3b: persiste lo stato normalizzato/migrato su disco e traccia in audit il ripristino automatico d'avvio
+    try {
+      atomicWriteTextSync(
+        path.join(dataDir, 'archivio_clam.json'),
+        JSON.stringify(state, null, 2) + '\n'
+      );
+    } catch {}
+    const cdmRowsAfter = state.cdmRows.length;
+    const csmRowsAfter = state.csmRows.length;
+    const rowsAfter = cdmRowsAfter + csmRowsAfter;
+    systemAlert = {
+      ...systemAlert,
+      rowsAfter,
+      cdmRowsAfter,
+      csmRowsAfter,
+    };
+    try {
+      appendAuditEventSync(dataDir, {
+        utente: 'Sistema',
+        azione: 'RIPRISTINO_AUTOMATICO_AVVIO',
+        motivo: `Ripristino automatico all'avvio da archivio_clam.json danneggiato usando "${systemAlert.restoredFrom}"`,
+        dettagli: {
+          backupFile: systemAlert.restoredFrom,
+          corruptedSavedAs: systemAlert.corruptedSavedAs,
+          rowsBefore: systemAlert.rowsBefore,
+          rowsAfter,
+          cdmRowsBefore: systemAlert.cdmRowsBefore,
+          csmRowsBefore: systemAlert.csmRowsBefore,
+          cdmRowsAfter,
+          csmRowsAfter,
+          estimatedRowsLost: systemAlert.estimatedRowsLost,
+          estimatedHoursLost: systemAlert.estimatedHoursLost,
+          restoredRowDigests: buildStateRowDigestMap(state),
+        },
+      });
+    } catch (autoAuditErr) {
+      console.error('[ERRORE AUDIT RIPRISTINO AUTOMATICO]', autoAuditErr);
+    }
+  }
   let readOnlyCorrupt = initialLoad.readOnlyCorrupt;
   let activePort = null;
   let activeHost = '127.0.0.1';

@@ -500,6 +500,74 @@ export function appendAuditEvent(
 }
 
 /**
+ * Variante sincrona di appendAuditEvent per eventi critici di bootstrap (es. M3b RIPRISTINO_AUTOMATICO_AVVIO)
+ * eseguiti prima dell'apertura del socket HTTP. Mantiene catena SHA-256, rotazione e `data/audit.head`.
+ */
+export function appendAuditEventSync(
+  dataDir = DEFAULT_DATA_DIR,
+  event = {},
+  { maxBytes = DEFAULT_AUDIT_MAX_BYTES } = {}
+) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  ensureAuditChainSealedSync(dataDir);
+
+  const auditFile = path.join(dataDir, AUDIT_ACTIVE_FILE);
+  const tail = readTailStateSync(dataDir);
+  const prevSeq = tail.lastSeq || 0;
+  const prevHash = prevSeq === 0 ? GENESIS_PREV_HASH : tail.lastHash || GENESIS_PREV_HASH;
+
+  if (fs.existsSync(auditFile) && Number.isFinite(maxBytes) && maxBytes > 0) {
+    const st = fs.statSync(auditFile);
+    if (st.size >= maxBytes && st.size > 0) {
+      const existingRotated = listAuditSegmentFilesSync(dataDir).filter((f) =>
+        /^audit\.seg\.\d{6}\.log$/.test(f)
+      );
+      const lastNum =
+        existingRotated.length > 0
+          ? Number(existingRotated[existingRotated.length - 1].slice(10, 16))
+          : 0;
+      const nextSegName = `audit.seg.${String(lastNum + 1).padStart(6, '0')}.log`;
+      fs.renameSync(auditFile, path.join(dataDir, nextSegName));
+    }
+  }
+
+  const seq = prevSeq + 1;
+  const record = {
+    id: crypto.randomUUID(),
+    seq,
+    prevHash,
+    timestamp: event.timestamp || new Date().toISOString(),
+    utente: String(event.utente || 'Sistema').trim() || 'Sistema',
+    azione: String(event.azione || 'EVENTO'),
+    registro: event.registro || null,
+    idRiga: event.idRiga || null,
+    partita: event.partita || null,
+    motivo: event.motivo || null,
+    prima: event.prima !== undefined ? event.prima : null,
+    dopo: event.dopo !== undefined ? event.dopo : null,
+    dettagli: event.dettagli || null,
+    ...(event.identitaForzatura ? { identitaForzatura: event.identitaForzatura } : {}),
+    ...(event.operatoreVerificato !== undefined
+      ? { operatoreVerificato: Boolean(event.operatoreVerificato) }
+      : {}),
+  };
+  record.hash = computeAuditRecordHash(record);
+
+  const line = JSON.stringify(record) + '\n';
+  const fd = fs.openSync(auditFile, 'a');
+  try {
+    fs.writeSync(fd, Buffer.from(line, 'utf8'));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  const rotatedCount = listAuditSegmentFilesSync(dataDir).filter((f) => f !== AUDIT_ACTIVE_FILE).length;
+  writeAuditHeadSync(dataDir, { seq: record.seq, hash: record.hash, rotatedCount });
+  return record;
+}
+
+/**
  * Legge gli eventi dell'audit log (attraverso `audit.log` e gli eventuali segmenti ruotati)
  * dal più recente al più vecchio e allega l'esito della verifica della catena di hash (`events.integrity`).
  */
