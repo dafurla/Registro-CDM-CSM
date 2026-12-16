@@ -7,6 +7,7 @@ import {
 } from '/shared/numbers.mjs';
 import {
   CELL_SPECS,
+  EDITABLE_ROW_FIELDS,
   validateAndNormalizeRow,
   suggestNextPartitaForYear,
   composeCdmNoteForPdf,
@@ -109,6 +110,15 @@ function apiHeaders(extra = {}) {
   const h = { 'Content-Type': 'application/json', ...extra };
   if (op) h['X-Operatore'] = encodeURIComponent(op);
   return h;
+}
+
+function pickEditableRowFields(type, row) {
+  const fields = EDITABLE_ROW_FIELDS[type === 'csm' ? 'csm' : 'cdm'] || [];
+  const out = {};
+  for (const k of fields) {
+    if (row && row[k] !== undefined) out[k] = row[k];
+  }
+  return out;
 }
 
 function apiRowHeaders(row, extra = {}) {
@@ -3238,7 +3248,7 @@ function bindGlobalEvents() {
             method: 'PUT',
             headers: apiRowHeaders(row),
             body: JSON.stringify({
-              ...row,
+              ...pickEditableRowFields(type, row),
               operatore,
               expectedVersion: currentVer,
               ...(unlockInfo?.password

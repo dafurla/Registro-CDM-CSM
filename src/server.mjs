@@ -29,6 +29,7 @@ import {
 import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from './migrate.mjs';
 import { appendAuditEvent, readAuditEvents } from './audit.mjs';
 import {
+  EDITABLE_ROW_FIELDS,
   validateAndNormalizeRow,
   validateVenditaDirettaPayload,
   syncCdmPrintFieldsFromVendite,
@@ -67,6 +68,7 @@ import {
   rolloverToNextVolume,
 } from './volumes.mjs';
 import {
+  VALID_ROLES,
   ROLE_LABELS_IT,
   MAX_PASSWORD_LENGTH,
   HTTP_SESSION_COOKIE_NAME,
@@ -901,6 +903,166 @@ function parseOptionalSogliaGiorni(searchParams) {
   const raw = searchParams.get('sogliaGiorni');
   if (raw === null || raw.trim() === '') return undefined;
   return parseBoundedNumber(raw, 'sogliaGiorni', { min: 1, max: 3650, integer: true });
+}
+
+const ROW_POST_ALLOWED_META_KEYS = {
+  cdm: new Set([
+    'operatore',
+    '_operatore',
+    '_autoPartita',
+    '_confirmedAmbiguous',
+    '_forzaGiacenza',
+    '_motivoForzatura',
+    '_passwordForzatura',
+    '_dualApprovalId',
+    '_confermaAccodaStampato',
+    '_insertAfterId',
+    '_insertAtIndex',
+    '_keepExactPosition',
+    '_venditaTipoDoc',
+    '_venditaNumDoc',
+    '_venditaDestinatario',
+    '_venditaQuantita',
+  ]),
+  csm: new Set([
+    'operatore',
+    '_operatore',
+    '_autoPartita',
+    '_confirmedAmbiguous',
+    '_forzaGiacenza',
+    '_motivoForzatura',
+    '_passwordForzatura',
+    '_dualApprovalId',
+    '_confermaAccodaStampato',
+    '_insertAfterId',
+    '_insertAtIndex',
+    '_keepExactPosition',
+  ]),
+};
+
+const ROW_PUT_ALLOWED_META_KEYS = new Set([
+  'operatore',
+  '_operatore',
+  'expectedVersion',
+  '_confirmedAmbiguous',
+  '_forzaGiacenza',
+  '_motivoForzatura',
+  '_passwordForzatura',
+  '_motivoForzaturaStampata',
+  '_forzaStampata',
+  '_dualApprovalId',
+  'motivo',
+]);
+
+const STATE_PUT_ALLOWED_ROOT_KEYS = new Set([
+  'specie',
+  'destinatari',
+  'duratePredefinite',
+  'operatori',
+  'profiliStampante',
+  'settings',
+  'catalogs',
+  'operatore',
+  '_operatore',
+]);
+
+const STATE_PUT_ALLOWED_SETTINGS_SECTIONS = new Set(['cdm', 'csm', 'general', 'quadratura']);
+
+const CONFIG_PUT_ALLOWED_ROOT_KEYS = new Set([
+  'azienda',
+  'veterinario',
+  'registri',
+  'rete',
+  'forzatura',
+  'bolloCe', // ignorato e forzato a IMMUTABLE_BOLLO_CE per retrocompatibilità Vincolo 1
+  'operatore',
+  '_operatore',
+]);
+
+const CONFIG_PUT_SUBKEY_RULES = {
+  azienda: new Set(['ragioneSociale', 'sottotitolo', 'sedi']),
+  veterinario: new Set(['qualifica', 'ente', 'nome']),
+  registri: new Set(['cdm', 'csm']),
+  rete: new Set([
+    'abilitaLan',
+    'lanBindHost',
+    'portaPreferita',
+    'richiediAutenticazione',
+    'consentiHttpInChiaro',
+    'sessioneDurataOre',
+    'https',
+  ]),
+  forzatura: new Set(['ruoliAutorizzati', 'doppioConsenso']),
+};
+
+const USER_POST_ALLOWED_KEYS = new Set([
+  'username',
+  'nomeCompleto',
+  'password',
+  'ruolo',
+  'operatore',
+  '_operatore',
+]);
+
+const USER_PATCH_ALLOWED_KEYS = new Set([
+  'nomeCompleto',
+  'ruolo',
+  'attivo',
+  'newPassword',
+  'operatore',
+  '_operatore',
+]);
+
+function findDisallowedObjectKeys(obj, allowedSet) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return [];
+  return Object.keys(obj).filter((k) => !allowedSet.has(k));
+}
+
+function buildWhitelistedRowInput(type, payload, existing = null) {
+  const fields = EDITABLE_ROW_FIELDS[type === 'csm' ? 'csm' : 'cdm'];
+  const out = {};
+  for (const key of fields) {
+    if (payload && Object.prototype.hasOwnProperty.call(payload, key) && payload[key] !== undefined) {
+      out[key] = payload[key];
+    } else if (existing && Object.prototype.hasOwnProperty.call(existing, key)) {
+      out[key] = existing[key];
+    }
+  }
+  if (type === 'cdm' && existing && Array.isArray(existing.venditeDirette)) {
+    out.venditeDirette = structuredClone(existing.venditeDirette);
+  }
+  return out;
+}
+
+function validateConfigWhitelistKeys(payload) {
+  const badRoot = findDisallowedObjectKeys(payload, CONFIG_PUT_ALLOWED_ROOT_KEYS);
+  if (badRoot.length > 0) return badRoot;
+  const nestedBad = [];
+  for (const [sec, allowedSet] of Object.entries(CONFIG_PUT_SUBKEY_RULES)) {
+    const val = payload?.[sec];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      for (const k of findDisallowedObjectKeys(val, allowedSet)) {
+        nestedBad.push(`${sec}.${k}`);
+      }
+    }
+  }
+  if (payload?.rete?.https && typeof payload.rete.https === 'object' && !Array.isArray(payload.rete.https)) {
+    const httpsAllowed = new Set(['abilitato', 'certPath', 'keyPath']);
+    for (const k of findDisallowedObjectKeys(payload.rete.https, httpsAllowed)) {
+      nestedBad.push(`rete.https.${k}`);
+    }
+  }
+  if (payload?.registri && typeof payload.registri === 'object' && !Array.isArray(payload.registri)) {
+    const regAllowed = new Set(['numeroRegistro', 'annoApertura', 'paginePerVolume', 'numerazioneNuovoVolume']);
+    for (const reg of ['cdm', 'csm']) {
+      if (payload.registri[reg] && typeof payload.registri[reg] === 'object' && !Array.isArray(payload.registri[reg])) {
+        for (const k of findDisallowedObjectKeys(payload.registri[reg], regAllowed)) {
+          nestedBad.push(`registri.${reg}.${k}`);
+        }
+      }
+    }
+  }
+  return nestedBad;
 }
 
 function validateStatePatch(patch) {
@@ -2124,6 +2286,15 @@ export function createAppServer({
         if (req.method === 'PUT') {
           if (!requireAccess(req, res, 'admin').ok) return;
           const payload = await readJsonObject(req);
+          const badCfgKeys = validateConfigWhitelistKeys(payload);
+          if (badCfgKeys.length > 0) {
+            return sendJson(res, 422, {
+              ok: false,
+              code: 'CAMPO_NON_AMMESSO',
+              disallowedFields: badCfgKeys,
+              error: `Campi di sistema o non ammessi nella configurazione: ${badCfgKeys.join(', ')}.`,
+            });
+          }
           const val = validateAndNormalizeConfig(payload, appConfig);
           if (!val.ok) {
             return sendJson(res, 422, {
@@ -2197,6 +2368,15 @@ export function createAppServer({
         }
         if (req.method === 'POST') {
           const payload = await readJsonObject(req);
+          const badUserKeys = findDisallowedObjectKeys(payload, USER_POST_ALLOWED_KEYS);
+          if (badUserKeys.length > 0) {
+            return sendJson(res, 422, {
+              ok: false,
+              code: 'CAMPO_NON_AMMESSO',
+              disallowedFields: badUserKeys,
+              error: `Campi non ammessi nella creazione utente: ${badUserKeys.join(', ')}.`,
+            });
+          }
           const operatore = resolveOperatore(req, payload) || 'Amministratore';
 
           return await commitMutation(
@@ -2228,6 +2408,22 @@ export function createAppServer({
         if (!requireAccess(req, res, 'admin').ok) return;
         const targetId = userItemMatch[1];
         const patch = await readJsonObject(req);
+        const badPatchKeys = findDisallowedObjectKeys(patch, USER_PATCH_ALLOWED_KEYS);
+        if (badPatchKeys.length > 0) {
+          return sendJson(res, 422, {
+            ok: false,
+            code: 'CAMPO_NON_AMMESSO',
+            disallowedFields: badPatchKeys,
+            error: `Campi di sistema o non ammessi nella modifica utente: ${badPatchKeys.join(', ')}.`,
+          });
+        }
+        if (patch.ruolo !== undefined && !VALID_ROLES.includes(patch.ruolo)) {
+          return sendJson(res, 422, {
+            ok: false,
+            code: 'RUOLO_NON_VALIDO',
+            error: `Ruolo utente non valido: "${String(patch.ruolo)}".`,
+          });
+        }
         const operatore = resolveOperatore(req, patch) || 'Amministratore';
 
         return await commitMutation(
@@ -2712,6 +2908,20 @@ export function createAppServer({
         if (stateErr) {
           return sendJson(res, 400, { ok: false, error: stateErr });
         }
+        const badStateKeys = findDisallowedObjectKeys(patch, STATE_PUT_ALLOWED_ROOT_KEYS);
+        if (patch.settings && typeof patch.settings === 'object' && !Array.isArray(patch.settings)) {
+          for (const k of findDisallowedObjectKeys(patch.settings, STATE_PUT_ALLOWED_SETTINGS_SECTIONS)) {
+            badStateKeys.push(`settings.${k}`);
+          }
+        }
+        if (badStateKeys.length > 0) {
+          return sendJson(res, 422, {
+            ok: false,
+            code: 'CAMPO_NON_AMMESSO',
+            disallowedFields: badStateKeys,
+            error: `Campi di sistema o non ammessi in PUT /api/state: ${badStateKeys.join(', ')}.`,
+          });
+        }
         const operatore = resolveOperatore(req, patch) || 'Operatore';
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit }) => {
           registerOperatoreInList(draftState, operatore);
@@ -2888,6 +3098,19 @@ export function createAppServer({
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
         const payload = await readJsonObject(req);
+        const allowedPostKeys = new Set([
+          ...EDITABLE_ROW_FIELDS[type],
+          ...ROW_POST_ALLOWED_META_KEYS[type],
+        ]);
+        const badPostKeys = findDisallowedObjectKeys(payload, allowedPostKeys);
+        if (badPostKeys.length > 0) {
+          return sendJson(res, 422, {
+            ok: false,
+            code: 'CAMPO_NON_AMMESSO',
+            disallowedFields: badPostKeys,
+            error: `Campi di sistema o non ammessi nell'inserimento riga ${type.toUpperCase()}: ${badPostKeys.join(', ')}.`,
+          });
+        }
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
@@ -2921,7 +3144,7 @@ export function createAppServer({
             );
           }
 
-          const candidatePayload = { ...payload };
+          const candidatePayload = buildWhitelistedRowInput(type, payload, null);
           const targetYear = extractRowYear(candidatePayload);
           const rawCode = String(candidatePayload.partita || '').trim();
           const alreadyUsedInYear =
@@ -3337,21 +3560,26 @@ export function createAppServer({
 
           let rettificaRow = null;
           if (payload.creaRettifica) {
-            const baseRettifica = {
-              ...prima,
-              ...(payload.datiRettifica || {}),
-              partita:
-                payload.datiRettifica?.partita ||
-                suggestNextPartitaForYear(type, draftState[listKey], prima.data),
-            };
-            delete baseRettifica.id;
-            delete baseRettifica.stato;
-            delete baseRettifica.stampata;
-            delete baseRettifica.stampataAt;
-            delete baseRettifica.stampataPagina;
-            delete baseRettifica.annullataAt;
-            delete baseRettifica.annullataDa;
-            delete baseRettifica.annullataMotivo;
+            if (payload.datiRettifica && typeof payload.datiRettifica === 'object') {
+              const badRettKeys = findDisallowedObjectKeys(
+                payload.datiRettifica,
+                new Set(EDITABLE_ROW_FIELDS[type])
+              );
+              if (badRettKeys.length > 0) {
+                return abort(
+                  sendJson(res, 422, {
+                    ok: false,
+                    code: 'CAMPO_NON_AMMESSO',
+                    disallowedFields: badRettKeys,
+                    error: `Campi di sistema non ammessi in datiRettifica: ${badRettKeys.join(', ')}.`,
+                  })
+                );
+              }
+            }
+            const baseRettifica = buildWhitelistedRowInput(type, payload.datiRettifica || {}, prima);
+            if (!payload.datiRettifica?.partita) {
+              baseRettifica.partita = suggestNextPartitaForYear(type, draftState[listKey], prima.data);
+            }
 
             const valRett = validateAndNormalizeRow(type, baseRettifica, draftState[listKey], {
               consentiDateFuture: true,
@@ -3573,6 +3801,19 @@ export function createAppServer({
 
         if (req.method === 'PUT') {
           const payload = await readJsonObject(req);
+          const allowedPutKeys = new Set([
+            ...EDITABLE_ROW_FIELDS[type],
+            ...ROW_PUT_ALLOWED_META_KEYS,
+          ]);
+          const badPutKeys = findDisallowedObjectKeys(payload, allowedPutKeys);
+          if (badPutKeys.length > 0) {
+            return sendJson(res, 422, {
+              ok: false,
+              code: 'CAMPO_NON_AMMESSO',
+              disallowedFields: badPutKeys,
+              error: `Campi di sistema o non ammessi nella modifica riga ${type.toUpperCase()}: ${badPutKeys.join(', ')}. Le vendite dirette si modificano solo dalle rotte /vendite.`,
+            });
+          }
           const operatore = resolveOperatore(req, payload) || 'Operatore';
 
           return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
@@ -3628,8 +3869,8 @@ export function createAppServer({
               printedPutAuth.consumeDualApproval();
             }
 
-            const mergedInput = { ...existing, ...payload };
-            const valRes = validateAndNormalizeRow(type, mergedInput, draftState[listKey], {
+            const whitelistedInput = buildWhitelistedRowInput(type, payload, existing);
+            const valRes = validateAndNormalizeRow(type, whitelistedInput, draftState[listKey], {
               excludeRowId: id,
               consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
               confirmedAmbiguous: payload._confirmedAmbiguous || {},
@@ -3739,9 +3980,8 @@ export function createAppServer({
             registerOperatoreInList(draftState, operatore);
 
             const updated = {
-              ...existing,
-              ...valRes.normalized,
               id,
+              ...valRes.normalized,
               volumeId: existing.volumeId,
               rowVersion: (existing.rowVersion || 1) + 1,
               stato: existing.stato || 'ATTIVA',
@@ -3751,19 +3991,14 @@ export function createAppServer({
               ...(existing.stampataAt !== undefined ? { stampataAt: existing.stampataAt } : {}),
               ...(existing.stampataDa !== undefined ? { stampataDa: existing.stampataDa } : {}),
               ...(existing.fuoriSequenza ? { fuoriSequenza: true } : {}),
+              ...(existing.rettificaDi ? { rettificaDi: existing.rettificaDi } : {}),
+              ...(existing.rettificaPartita ? { rettificaPartita: existing.rettificaPartita } : {}),
+              ...(existing.sostituitaDa ? { sostituitaDa: existing.sostituitaDa } : {}),
+              ...(existing.createdAt ? { createdAt: existing.createdAt } : {}),
+              ...(existing.creatoDa ? { creatoDa: existing.creatoDa } : {}),
               updatedAt: new Date().toISOString(),
               modificatoDa: operatore,
             };
-            delete updated._confirmedAmbiguous;
-            delete updated._forzaGiacenza;
-            delete updated._motivoForzatura;
-            delete updated._passwordForzatura;
-            delete updated._motivoForzaturaStampata;
-            delete updated._forzaStampata;
-            delete updated._dualApprovalId;
-            delete updated.expectedVersion;
-            delete updated._operatore;
-            delete updated.operatore;
 
             draftState[listKey][idx] = updated;
             syncCatalogsAndFlatArrays(draftState);
@@ -3808,6 +4043,33 @@ export function createAppServer({
         if (!requireAccess(req, res, 'write_cdm').ok) return;
         const cdmId = venditeAddMatch[1];
         const payload = await readJsonObject(req);
+        const allowedSaleKeys = new Set([
+          'tipoDoc',
+          'numDoc',
+          'data',
+          'quantita',
+          'destinatario',
+          'note',
+          'operatore',
+          '_operatore',
+          'expectedVersion',
+          '_confirmedAmbiguousQuantita',
+          '_forzaGiacenza',
+          '_motivoForzatura',
+          '_passwordForzatura',
+          '_motivoForzaturaStampata',
+          '_forzaStampata',
+          '_dualApprovalId',
+        ]);
+        const badSaleKeys = findDisallowedObjectKeys(payload, allowedSaleKeys);
+        if (badSaleKeys.length > 0) {
+          return sendJson(res, 422, {
+            ok: false,
+            code: 'CAMPO_NON_AMMESSO',
+            disallowedFields: badSaleKeys,
+            error: `Campi di sistema o non ammessi nella vendita diretta: ${badSaleKeys.join(', ')}.`,
+          });
+        }
         const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {

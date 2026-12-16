@@ -480,7 +480,6 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Operatore-A' },
           body: JSON.stringify({
-            ...targetRow,
             note: 'Modifica Operatore A',
             expectedVersion: 1,
           }),
@@ -489,7 +488,6 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Operatore-B' },
           body: JSON.stringify({
-            ...targetRow,
             note: 'Modifica Operatore B',
             expectedVersion: 1,
           }),

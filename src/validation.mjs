@@ -40,6 +40,19 @@ export const CELL_SPECS = {
   },
 };
 
+// Whitelist esplicita dei campi di riga modificabili dall'utente derivata da CELL_SPECS (M2)
+export const EDITABLE_ROW_FIELDS = Object.freeze({
+  cdm: Object.freeze([
+    ...Object.keys(CELL_SPECS.cdm),
+    'zonaProduzione',
+    'classeSanitaria',
+    'dataOraInizioDep',
+    'dataOraFineDep',
+    'temperaturaAcqua',
+  ]),
+  csm: Object.freeze([...Object.keys(CELL_SPECS.csm)]),
+});
+
 // Scala predefinita del foglio ufficiale A3 rispetto al tracciato Clodia Print (~2.054 CDM, ~2.088 CSM)
 export const DEFAULT_A3_SCALE = {
   cdm: 1190.55 / 579.589,
@@ -620,10 +633,10 @@ export function validateAndNormalizeRow(
   const ambiguous = {};
   const cellPreviews = {};
 
-  const normalized = { ...rawRow };
+  const normalized = {};
   for (const key of Object.keys(specs)) {
-    if (normalized[key] !== undefined && normalized[key] !== null) {
-      normalized[key] = String(normalized[key]).trim();
+    if (rawRow?.[key] !== undefined && rawRow?.[key] !== null) {
+      normalized[key] = String(rawRow[key]).trim();
     } else {
       normalized[key] = '';
     }
