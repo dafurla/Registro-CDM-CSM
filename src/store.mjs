@@ -8,6 +8,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const DEFAULT_DATA_DIR = path.resolve(__dirname, '..', 'data');
 export const MAX_DAILY_BACKUPS = 30;
+export const MAX_INTRADAY_BACKUPS = 48;
+export const DEFAULT_INTRADAY_INTERVAL_MINUTES = 10;
+export const MAX_PRE_BACKUPS = 20;
+export const EXTERNAL_BACKUP_META_FILE = '.external_backup_status.json';
 
 let tmpCounter = 0;
 const storeLocks = new Map();
@@ -470,6 +474,7 @@ async function ensureDailyRotatingBackup(dataDir, fallbackData, now = new Date()
 
   const ymd = formatLocalDateYmd(now);
   const dailyFile = path.join(backupDir, `archivio_clam_${ymd}.json`);
+  let createdNewDaily = false;
 
   if (!fs.existsSync(dailyFile)) {
     const dbFile = path.join(dataDir, 'archivio_clam.json');
@@ -489,6 +494,7 @@ async function ensureDailyRotatingBackup(dataDir, fallbackData, now = new Date()
       snapshotContent = JSON.stringify(fallbackData, null, 2) + '\n';
     }
     await atomicWriteText(dailyFile, snapshotContent);
+    createdNewDaily = true;
   }
 
   // Rotazione: conserva gli ultimi maxBackups backup giornalieri automatici
@@ -505,16 +511,162 @@ async function ensureDailyRotatingBackup(dataDir, fallbackData, now = new Date()
       } catch {}
     }
   }
+
+  return { createdNewDaily, dailyFile };
+}
+
+function parseIntradayFilenameMs(name) {
+  const m = /^archivio_clam_(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})\.json$/i.exec(name);
+  if (!m) return null;
+  const [, y, mo, d, hh, mm, ss] = m;
+  return new Date(
+    Number(y),
+    Number(mo) - 1,
+    Number(d),
+    Number(hh),
+    Number(mm),
+    Number(ss)
+  ).getTime();
 }
 
 /**
- * Crea un backup esplicito e verificato prima di eseguire una migrazione dello schema dati.
+ * M4: Dopo ogni salvataggio riuscito, se è trascorso l'intervallo minimo configurabile (default 10 min)
+ * dall'ultimo snapshot intraday, crea `archivio_clam_YYYY-MM-DD_HHMMSS.json` e conserva gli ultimi N (default 48).
  */
-export async function createPreMigrationBackup(dataDir = DEFAULT_DATA_DIR, label = 'migrazione', now = new Date()) {
+async function ensureIntradayRotatingBackup(
+  dataDir,
+  currentData,
+  now = new Date(),
+  {
+    intervalMinutes = DEFAULT_INTRADAY_INTERVAL_MINUTES,
+    maxIntraday = MAX_INTRADAY_BACKUPS,
+  } = {}
+) {
+  const backupDir = path.join(dataDir, 'backup');
+  await fs.promises.mkdir(backupDir, { recursive: true });
+
+  const entries = await fs.promises.readdir(backupDir);
+  const intradayFiles = entries
+    .filter((f) => /^archivio_clam_\d{4}-\d{2}-\d{2}_\d{6}\.json$/i.test(f))
+    .sort();
+
+  let latestIntradayMs = null;
+  for (const fname of intradayFiles) {
+    const ts = parseIntradayFilenameMs(fname);
+    if (ts !== null && (latestIntradayMs === null || ts > latestIntradayMs)) {
+      latestIntradayMs = ts;
+    }
+  }
+
+  const minIntervalMs = Math.max(1, Number(intervalMinutes) || DEFAULT_INTRADAY_INTERVAL_MINUTES) * 60 * 1000;
+  const shouldCreate =
+    latestIntradayMs === null || now.getTime() - latestIntradayMs >= minIntervalMs;
+
+  if (shouldCreate) {
+    const snapName = `archivio_clam_${formatLocalTimestampCompact(now)}.json`;
+    const snapPath = path.join(backupDir, snapName);
+    if (!fs.existsSync(snapPath)) {
+      await atomicWriteText(snapPath, JSON.stringify(currentData, null, 2) + '\n');
+      intradayFiles.push(snapName);
+      intradayFiles.sort();
+    }
+  }
+
+  const cap = Math.max(1, Number(maxIntraday) || MAX_INTRADAY_BACKUPS);
+  if (intradayFiles.length > cap) {
+    const toRemove = intradayFiles.slice(0, intradayFiles.length - cap);
+    for (const oldName of toRemove) {
+      try {
+        await fs.promises.unlink(path.join(backupDir, oldName));
+      } catch {}
+    }
+  }
+}
+
+function parsePreBackupTimestampMs(name, fallbackMtimeMs) {
+  const compactMatch = /(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})(\d{2})/.exec(name);
+  if (compactMatch) {
+    const [, y, mo, d, hh, mm, ss] = compactMatch;
+    return new Date(
+      Number(y),
+      Number(mo) - 1,
+      Number(d),
+      Number(hh),
+      Number(mm),
+      Number(ss)
+    ).getTime();
+  }
+  const epochMatch = /^pre_[a-zA-Z0-9_-]+_(\d{10,15})\.json$/i.exec(name);
+  if (epochMatch) {
+    return Number(epochMatch[1]);
+  }
+  return fallbackMtimeMs;
+}
+
+function isMigrationBackupFilename(name) {
+  return /^pre_(?:migrazione|v\d+_to_v\d+)(?:_|\.json$)/i.test(name);
+}
+
+/**
+ * M4: Rotazione dei file `pre_*` e `pre_ripristino_*` conservando gli ultimi `maxPreBackups` (default 20),
+ * senza MAI cancellare i backup generati da migrazioni dello schema nell'ultimo mese (31 giorni).
+ */
+export async function rotatePreOperationBackups(
+  dataDir = DEFAULT_DATA_DIR,
+  { now = new Date(), maxPreBackups = MAX_PRE_BACKUPS } = {}
+) {
+  const backupDir = path.join(dataDir, 'backup');
+  if (!fs.existsSync(backupDir)) return;
+
+  const entries = await fs.promises.readdir(backupDir);
+  const preNames = entries.filter((f) => /^pre_.+\.json$/i.test(f));
+  const cap = Math.max(1, Number(maxPreBackups) || MAX_PRE_BACKUPS);
+  if (preNames.length <= cap) return;
+
+  const oneMonthMs = 31 * 24 * 3600 * 1000;
+  const nowMs = now.getTime();
+
+  const items = [];
+  for (const name of preNames) {
+    const fullPath = path.join(backupDir, name);
+    let mtimeMs = 0;
+    try {
+      mtimeMs = (await fs.promises.stat(fullPath)).mtimeMs;
+    } catch {
+      continue;
+    }
+    const tsMs = parsePreBackupTimestampMs(name, mtimeMs);
+    const isRecentMigration =
+      isMigrationBackupFilename(name) && nowMs - tsMs <= oneMonthMs;
+    items.push({ name, fullPath, tsMs, isRecentMigration });
+  }
+
+  // Ordina dal più vecchio al più recente
+  items.sort((a, b) => (a.tsMs !== b.tsMs ? a.tsMs - b.tsMs : a.name.localeCompare(b.name)));
+
+  const newestProtectedCutoff = Math.max(0, items.length - cap);
+  for (let i = 0; i < newestProtectedCutoff; i++) {
+    const item = items[i];
+    if (item.isRecentMigration) continue;
+    try {
+      await fs.promises.unlink(item.fullPath);
+    } catch {}
+  }
+}
+
+/**
+ * Crea un backup esplicito e verificato prima di eseguire una migrazione dello schema dati o un ripristino.
+ */
+export async function createPreMigrationBackup(
+  dataDir = DEFAULT_DATA_DIR,
+  label = 'migrazione',
+  now = new Date(),
+  { maxPreBackups = MAX_PRE_BACKUPS } = {}
+) {
   const dbFile = path.join(dataDir, 'archivio_clam.json');
   if (!fs.existsSync(dbFile)) return null;
   const raw = await fs.promises.readFile(dbFile, 'utf8');
-  JSON.parse(raw); // Verifica integrità prima di salvare il backup pre-migrazione
+  JSON.parse(raw); // Verifica integrità prima di salvare il backup pre-operazione
   const backupDir = path.join(dataDir, 'backup');
   await fs.promises.mkdir(backupDir, { recursive: true });
   const safeLabel = String(label).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -525,6 +677,7 @@ export async function createPreMigrationBackup(dataDir = DEFAULT_DATA_DIR, label
     target = path.join(backupDir, `pre_${safeLabel}_${ts}_${suffix++}.json`);
   }
   await atomicWriteText(target, raw.endsWith('\n') ? raw : `${raw}\n`);
+  await rotatePreOperationBackups(dataDir, { now, maxPreBackups });
   return target;
 }
 
@@ -818,15 +971,273 @@ export function loadStore(dataDir = DEFAULT_DATA_DIR) {
   return loadStoreWithMeta(dataDir).state;
 }
 
+export function readExternalBackupStatusSync(dataDir = DEFAULT_DATA_DIR) {
+  const metaPath = path.join(dataDir, EXTERNAL_BACKUP_META_FILE);
+  if (!fs.existsSync(metaPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function hasSuccessfulExternalBackupTodaySync(
+  dataDir = DEFAULT_DATA_DIR,
+  externalDir = '',
+  now = new Date()
+) {
+  const targetRoot = String(externalDir || '').trim();
+  if (!targetRoot) return false;
+  const meta = readExternalBackupStatusSync(dataDir);
+  if (!meta || meta.ok !== true || !meta.lastSuccessAt) return false;
+  let resolvedTarget = targetRoot;
+  try {
+    resolvedTarget = path.resolve(targetRoot);
+  } catch {}
+  if (meta.externalDir !== resolvedTarget) return false;
+  const lastDate = new Date(meta.lastSuccessAt);
+  if (Number.isNaN(lastDate.getTime())) return false;
+  return formatLocalDateYmd(lastDate) === formatLocalDateYmd(now);
+}
+
+function listExternalPerimeterFilesSync(dataDir) {
+  if (!fs.existsSync(dataDir)) return [];
+  const entries = fs.readdirSync(dataDir);
+  const rotatedSegments = entries
+    .filter((f) => /^audit\.seg\.\d{6}\.log$/.test(f))
+    .sort();
+  const candidates = [
+    'archivio_clam.json',
+    ...rotatedSegments,
+    'audit.log',
+    'audit.head',
+    'users.json',
+    'forzatura.json',
+    'config.json',
+  ];
+  return candidates.filter((name) => entries.includes(name));
+}
+
+function sha256BufferHex(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function atomicWriteBufferSync(targetFile, buf) {
+  const dir = path.dirname(targetFile);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpFile = makeTempPath(targetFile);
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpFile, 'w');
+    fs.writeSync(fd, buf, 0, buf.length, 0);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpFile, targetFile);
+  } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {}
+    throw err;
+  }
+}
+
+async function atomicWriteBuffer(targetFile, buf) {
+  const dir = path.dirname(targetFile);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpFile = makeTempPath(targetFile);
+  let fh = null;
+  try {
+    fh = await fs.promises.open(tmpFile, 'w');
+    await fh.writeFile(buf);
+    await fh.sync();
+    await fh.close();
+    fh = null;
+    await fs.promises.rename(tmpFile, targetFile);
+  } catch (err) {
+    if (fh !== null) {
+      try { await fh.close(); } catch {}
+    }
+    try {
+      if (fs.existsSync(tmpFile)) await fs.promises.unlink(tmpFile);
+    } catch {}
+    throw err;
+  }
+}
+
+/**
+ * M4: Esegue la copia esterna verificata (rilettura da disco e confronto hash SHA-256)
+ * dell'intero perimetro documentato (archivio_clam.json, audit.log + segmenti, audit.head, users.json, forzatura.json, config.json).
+ */
+export async function performVerifiedExternalBackup(
+  dataDir = DEFAULT_DATA_DIR,
+  externalDir,
+  { now = new Date() } = {}
+) {
+  const targetRoot = String(externalDir || '').trim();
+  if (!targetRoot) return null;
+
+  const prevStatus = readExternalBackupStatusSync(dataDir);
+  const metaPath = path.join(dataDir, EXTERNAL_BACKUP_META_FILE);
+  try {
+    await fs.promises.mkdir(targetRoot, { recursive: true });
+    const filesToCopy = listExternalPerimeterFilesSync(dataDir);
+    const verifiedFiles = {};
+
+    for (const fname of filesToCopy) {
+      const srcPath = path.join(dataDir, fname);
+      const dstPath = path.join(targetRoot, fname);
+      const srcBuf = await fs.promises.readFile(srcPath);
+      const expectedSha = sha256BufferHex(srcBuf);
+
+      await atomicWriteBuffer(dstPath, srcBuf);
+
+      // Rilettura integrale dalla destinazione e confronto SHA-256
+      const readBackBuf = await fs.promises.readFile(dstPath);
+      const actualSha = sha256BufferHex(readBackBuf);
+      if (readBackBuf.length !== srcBuf.length || actualSha !== expectedSha) {
+        throw new Error(
+          `Verifica integrità SHA-256 fallita dopo la copia di "${fname}" nella cartella esterna.`
+        );
+      }
+      verifiedFiles[fname] = { sizeBytes: srcBuf.length, sha256: actualSha };
+    }
+
+    const isoNow = now.toISOString();
+    const manifest = {
+      copiedAt: isoNow,
+      sourceDataDir: path.resolve(dataDir),
+      files: verifiedFiles,
+    };
+    await atomicWriteText(
+      path.join(targetRoot, 'backup_manifest.json'),
+      JSON.stringify(manifest, null, 2) + '\n'
+    );
+
+    const statusObj = {
+      ok: true,
+      lastSuccessAt: isoNow,
+      lastAttemptAt: isoNow,
+      externalDir: path.resolve(targetRoot),
+      verifiedFiles,
+      lastError: null,
+    };
+    await atomicWriteText(metaPath, JSON.stringify(statusObj, null, 2) + '\n');
+    return statusObj;
+  } catch (err) {
+    const failStatus = {
+      ok: false,
+      lastSuccessAt: prevStatus?.lastSuccessAt || null,
+      lastAttemptAt: now.toISOString(),
+      externalDir: targetRoot,
+      verifiedFiles: prevStatus?.verifiedFiles || {},
+      lastError: err.message,
+    };
+    try {
+      await atomicWriteText(metaPath, JSON.stringify(failStatus, null, 2) + '\n');
+    } catch {}
+    throw err;
+  }
+}
+
+export function performVerifiedExternalBackupSync(
+  dataDir = DEFAULT_DATA_DIR,
+  externalDir,
+  { now = new Date() } = {}
+) {
+  const targetRoot = String(externalDir || '').trim();
+  if (!targetRoot) return null;
+
+  const prevStatus = readExternalBackupStatusSync(dataDir);
+  const metaPath = path.join(dataDir, EXTERNAL_BACKUP_META_FILE);
+  try {
+    fs.mkdirSync(targetRoot, { recursive: true });
+    const filesToCopy = listExternalPerimeterFilesSync(dataDir);
+    const verifiedFiles = {};
+
+    for (const fname of filesToCopy) {
+      const srcPath = path.join(dataDir, fname);
+      const dstPath = path.join(targetRoot, fname);
+      const srcBuf = fs.readFileSync(srcPath);
+      const expectedSha = sha256BufferHex(srcBuf);
+
+      atomicWriteBufferSync(dstPath, srcBuf);
+
+      const readBackBuf = fs.readFileSync(dstPath);
+      const actualSha = sha256BufferHex(readBackBuf);
+      if (readBackBuf.length !== srcBuf.length || actualSha !== expectedSha) {
+        throw new Error(
+          `Verifica integrità SHA-256 fallita dopo la copia di "${fname}" nella cartella esterna.`
+        );
+      }
+      verifiedFiles[fname] = { sizeBytes: srcBuf.length, sha256: actualSha };
+    }
+
+    const isoNow = now.toISOString();
+    const manifest = {
+      copiedAt: isoNow,
+      sourceDataDir: path.resolve(dataDir),
+      files: verifiedFiles,
+    };
+    atomicWriteTextSync(
+      path.join(targetRoot, 'backup_manifest.json'),
+      JSON.stringify(manifest, null, 2) + '\n'
+    );
+
+    const statusObj = {
+      ok: true,
+      lastSuccessAt: isoNow,
+      lastAttemptAt: isoNow,
+      externalDir: path.resolve(targetRoot),
+      verifiedFiles,
+      lastError: null,
+    };
+    atomicWriteTextSync(metaPath, JSON.stringify(statusObj, null, 2) + '\n');
+    return statusObj;
+  } catch (err) {
+    const failStatus = {
+      ok: false,
+      lastSuccessAt: prevStatus?.lastSuccessAt || null,
+      lastAttemptAt: now.toISOString(),
+      externalDir: targetRoot,
+      verifiedFiles: prevStatus?.verifiedFiles || {},
+      lastError: err.message,
+    };
+    try {
+      atomicWriteTextSync(metaPath, JSON.stringify(failStatus, null, 2) + '\n');
+    } catch {}
+    throw err;
+  }
+}
+
 export function saveStore(data, dataDir = DEFAULT_DATA_DIR, options = {}) {
-  const { now = new Date(), maxBackups = MAX_DAILY_BACKUPS } = options;
+  const {
+    now = new Date(),
+    maxBackups = MAX_DAILY_BACKUPS,
+    intradayIntervalMinutes = DEFAULT_INTRADAY_INTERVAL_MINUTES,
+    maxIntradayBackups = MAX_INTRADAY_BACKUPS,
+    maxPreBackups = MAX_PRE_BACKUPS,
+    onDailySnapshotCreated = null,
+  } = options;
   return withStoreLock(dataDir, async () => {
     const dbFile = path.join(dataDir, 'archivio_clam.json');
     await fs.promises.mkdir(dataDir, { recursive: true });
-    await ensureDailyRotatingBackup(dataDir, data, now, maxBackups);
+    const { createdNewDaily } = await ensureDailyRotatingBackup(dataDir, data, now, maxBackups);
     data.updatedAt = now.toISOString();
     const serialized = JSON.stringify(data, null, 2) + '\n';
     await atomicWriteText(dbFile, serialized);
+    await ensureIntradayRotatingBackup(dataDir, data, now, {
+      intervalMinutes: intradayIntervalMinutes,
+      maxIntraday: maxIntradayBackups,
+    });
+    await rotatePreOperationBackups(dataDir, { now, maxPreBackups });
+    if (createdNewDaily && typeof onDailySnapshotCreated === 'function') {
+      onDailySnapshotCreated();
+    }
     return data;
   });
 }

@@ -88,6 +88,13 @@ export function createDefaultConfig() {
         minutiValidita: 10,
       },
     },
+    backup: {
+      intervalloIntradayMinuti: 10,
+      maxIntraday: 48,
+      maxGiornalieri: 30,
+      maxPreOperazione: 20,
+      cartellaEsterna: '',
+    },
   };
 }
 
@@ -252,6 +259,55 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     baseConfig?.forzatura || defaults.forzatura
   );
 
+  const srcBackup = {
+    ...defaults.backup,
+    ...(baseConfig?.backup || {}),
+    ...(input?.backup || {}),
+  };
+  const intervalloIntradayMinuti = Number(srcBackup.intervalloIntradayMinuti);
+  const maxIntraday = Number(srcBackup.maxIntraday);
+  const maxGiornalieri = Number(srcBackup.maxGiornalieri);
+  const maxPreOperazione = Number(srcBackup.maxPreOperazione);
+  const cartellaEsterna = String(srcBackup.cartellaEsterna ?? '').trim();
+
+  if (
+    !Number.isInteger(intervalloIntradayMinuti) ||
+    intervalloIntradayMinuti < 1 ||
+    intervalloIntradayMinuti > 1440
+  ) {
+    errors['backup.intervalloIntradayMinuti'] =
+      'L’intervallo minimo degli snapshot intraday deve essere un intero tra 1 e 1440 minuti.';
+  }
+  if (!Number.isInteger(maxIntraday) || maxIntraday < 1 || maxIntraday > 500) {
+    errors['backup.maxIntraday'] = 'Il numero massimo di snapshot intraday deve essere compreso tra 1 e 500.';
+  }
+  if (!Number.isInteger(maxGiornalieri) || maxGiornalieri < 1 || maxGiornalieri > 365) {
+    errors['backup.maxGiornalieri'] = 'Il numero massimo di backup giornalieri deve essere compreso tra 1 e 365.';
+  }
+  if (!Number.isInteger(maxPreOperazione) || maxPreOperazione < 1 || maxPreOperazione > 200) {
+    errors['backup.maxPreOperazione'] =
+      'Il numero massimo di backup pre-operazione deve essere compreso tra 1 e 200.';
+  }
+  if (cartellaEsterna.includes('\0') || cartellaEsterna.length > 512) {
+    errors['backup.cartellaEsterna'] = 'Percorso cartella di backup esterna non valido.';
+  }
+
+  const backup = {
+    intervalloIntradayMinuti: Number.isInteger(intervalloIntradayMinuti)
+      ? Math.max(1, Math.min(1440, intervalloIntradayMinuti))
+      : defaults.backup.intervalloIntradayMinuti,
+    maxIntraday: Number.isInteger(maxIntraday)
+      ? Math.max(1, Math.min(500, maxIntraday))
+      : defaults.backup.maxIntraday,
+    maxGiornalieri: Number.isInteger(maxGiornalieri)
+      ? Math.max(1, Math.min(365, maxGiornalieri))
+      : defaults.backup.maxGiornalieri,
+    maxPreOperazione: Number.isInteger(maxPreOperazione)
+      ? Math.max(1, Math.min(200, maxPreOperazione))
+      : defaults.backup.maxPreOperazione,
+    cartellaEsterna: cartellaEsterna.includes('\0') ? '' : cartellaEsterna.slice(0, 512),
+  };
+
   const config = {
     schemaVersion: 1,
     bolloCe: IMMUTABLE_BOLLO_CE, // Mai modificabile (Vincolo 1)
@@ -264,6 +320,7 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     registri,
     rete,
     forzatura,
+    backup,
   };
 
   return {

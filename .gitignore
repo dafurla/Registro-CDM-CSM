@@ -16,6 +16,7 @@ data/*
 .port.err
 .instance.lock
 data/.instance.lock
+data/.external_backup_status.json
 repomix-output.*
 dist/
 coverage/

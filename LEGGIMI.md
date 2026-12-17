@@ -89,24 +89,28 @@ Per impostazione predefinita il programma è **isolato in locale (`127.0.0.1`)**
 
 ## Procedure di Backup e Ripristino
 
-### File presenti nella cartella `data/`
-- `data/archivio_clam.json` — archivio principale dei registri e dei volumi (schema `v4`).
-- `data/config.json` — configurazione azienda, sedi, veterinario, volumi e rete.
-- `data/users.json` — anagrafica utenti multi-postazione con password sottoposte a hash `scrypt` + salt.
-- `data/audit.log` — registro immutabile append-only (JSON Lines) di tutte le operazioni.
-- `data/backup/archivio_clam_YYYY-MM-DD.json` — backup automatici giornalieri (conservati gli ultimi 30).
-- `data/backup/pre_v*_to_v*_*.json` e `pre_ripristino_*.json` — backup preventivi creati prima di ogni migrazione o ripristino.
+### Perimetro completo di Backup/Ripristino in `data/`
+Il perimetro ufficiale di continuità operativa comprende **tutti** i seguenti file della cartella `data/`:
+- `data/archivio_clam.json` — archivio principale dei registri, righe, vendite dirette e volumi (schema `v4`).
+- `data/audit.log` (+ eventuali segmenti ruotati `data/audit.seg.NNNNNN.log`) e `data/audit.head` — registro immutabile append-only protetto da catena di hash SHA-256 e sigillo anti-troncamento.
+- `data/users.json` — anagrafica utenti e ruoli con password sottoposte a hash `scrypt` + salt.
+- `data/forzatura.json` — credenziale amministrativa di sblocco locale (`scrypt` + salt) quando l'autenticazione multi-utente è disattivata.
+- `data/config.json` — configurazione azienda, sedi, veterinario, volumi, rete/HTTPS e politica di backup.
+- `data/backup/archivio_clam_YYYY-MM-DD.json` — snapshot automatici giornalieri (conservati gli ultimi `30`, configurabile con `backup.maxGiornalieri`).
+- `data/backup/archivio_clam_YYYY-MM-DD_HHMMSS.json` — snapshot automatici intraday creati dopo ogni salvataggio se sono trascorsi almeno `10` minuti dal precedente (conservati gli ultimi `48`, configurabili con `backup.intervalloIntradayMinuti` e `backup.maxIntraday`).
+- `data/backup/pre_v*_to_v*_*.json` e `pre_ripristino_*.json` — backup preventivi creati prima di ogni migrazione o ripristino (conservati gli ultimi `20` con `backup.maxPreOperazione`, **senza mai cancellare i backup generati da migrazioni dell'ultimo mese**).
 
-### Come eseguire un Backup manuale esterno
-- Apri la scheda **🩺 Stato Sistema** (oppure **⚙️ Impostazioni**) e clicca **💾 Scarica Backup Attuale (.json)** per salvare una copia su chiavetta USB o cartella esterna aziendale. Copia periodicamente anche `data/audit.log` e `data/config.json`.
+### Copia esterna automatica verificata (`backup.cartellaEsterna`) e Backup manuale
+- **Copia esterna automatica con verifica SHA-256:** impostando in `data/config.json` la chiave `"backup": { "cartellaEsterna": "D:\\Backup_CLAM" }` (unità esterna USB o percorso di rete UNC `\\\\NAS\\Backup_CLAM`), dopo ogni nuovo snapshot giornaliero e a ogni chiusura del programma vengono copiati automaticamente `archivio_clam.json`, `audit.log` (+ segmenti ruotati), `audit.head`, `users.json`, `forzatura.json` e `config.json` con **rilettura integrale e confronto dell'hash SHA-256** (`backup_manifest.json`). Eventuali errori di copia mostrano immediatamente un avviso di sistema in cima all'interfaccia; la scheda **🩺 Stato Sistema** riporta data/ora dell'ultima copia esterna e avvisa se assente o più vecchia di 7 giorni.
+- **Backup manuale:** dalla scheda **🩺 Stato Sistema** (oppure **⚙️ Impostazioni**) clicca **💾 Scarica Backup Attuale (.json)** e archivia su supporto esterno anche `data/audit.log`, `data/audit.head`, `data/users.json` e `data/config.json`.
 
 ### Come eseguire il Ripristino da Backup
 1. **Ripristino Guidato dall'interfaccia (consigliato):**
    - Apri la scheda **🩺 Stato Sistema** → sezione **📂 Ripristino Guidato da Backup**.
-   - Scegli un backup automatico dal menu a tendina `data/backup/` e clicca **👁️ Mostra Anteprima** (oppure carica un file `.json` esterno con **📁 Scegli file .json dal PC**).
-   - Controlla nel riquadro di anteprima la **data del backup** e il **numero di righe CDM e CSM** (attive e annullate).
-   - Clicca **✅ Confermo: Ripristina questo Backup**: il programma salva prima automaticamente lo stato corrente in `data/backup/pre_ripristino_<timestamp>.json`, ripristina l'archivio e registra l'evento `RIPRISTINO_BACKUP` in `data/audit.log`.
+   - Scegli uno snapshot giornaliero o intraday dal menu a tendina `data/backup/` e clicca **👁️ Mostra Anteprima** (oppure carica un file `.json` esterno con **📁 Scegli file .json dal PC**).
+   - Controlla nel riquadro di anteprima la **data del backup**, il **numero di righe CDM e CSM** e l'eventuale avviso di impatto su righe già stampate.
+   - Inserisci la credenziale amministrativa di riautenticazione/sblocco (e la motivazione di almeno 15 caratteri qualora il backup rimuova o modifichi righe già stampate) e clicca **✅ Confermo: Ripristina questo Backup**: il programma salva prima lo stato corrente in `data/backup/pre_ripristino_<timestamp>.json`, ripristina l'archivio e registra l'evento `RIPRISTINO_BACKUP` (con hash SHA-256, conteggi e differenze ID) in `data/audit.log`.
 2. **Ripristino automatico all'avvio in caso di file danneggiato:**
-   - Se per un'interruzione improvvisa di corrente `data/archivio_clam.json` risultasse illeggibile all'avvio, il programma **non lo sovrascrive** (lo rinomina in `archivio_clam.corrotto_<timestamp>.json`), ripristina automaticamente l'ultimo backup valido da `data/backup/` e mostra un avviso giallo in cima alla schermata.
-3. **Ripristino manuale a programma chiuso:**
-   - Chiudi la finestra del server Node, conserva una copia del file `data/archivio_clam.json` esistente, copia il file `data/backup/archivio_clam_YYYY-MM-DD.json` scelto rinominandolo `data/archivio_clam.json` e riavvia `AVVIA_REGISTRO_CLAM.bat`, eseguendo poi **🔍 Verifica Integrità Ora** dalla scheda **🩺 Stato Sistema**.
+   - Se `data/archivio_clam.json` risultasse danneggiato all'avvio, il programma lo conserva intatto in `archivio_clam.corrotto_<timestamp>.json`, ripristina lo snapshot intraday/giornaliero valido più recente per data nel nome file, registra `RIPRISTINO_AUTOMATICO_AVVIO` nell'audit e segnala nel banner in alto le ore e le righe potenzialmente perse.
+3. **Ripristino completo del perimetro da copia esterna a programma chiuso:**
+   - Chiudi il server Node, conserva una copia dell'intera cartella `data/` corrente, ricopia dalla cartella esterna `archivio_clam.json`, `audit.log` (+ eventuali `audit.seg.*.log`), `audit.head`, `users.json`, `forzatura.json` e `config.json` dentro `data/`, riavvia `AVVIA_REGISTRO_CLAM.bat` ed esegui **🔍 Verifica Integrità Ora** dalla scheda **🩺 Stato Sistema**.

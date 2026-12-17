@@ -26,6 +26,10 @@ import {
   syncCatalogsAndFlatArrays,
   formatDestinatarioDisplay,
   atomicWriteTextSync,
+  rotatePreOperationBackups,
+  performVerifiedExternalBackup,
+  performVerifiedExternalBackupSync,
+  hasSuccessfulExternalBackupTodaySync,
 } from './store.mjs';
 import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from './migrate.mjs';
 import {
@@ -989,6 +993,7 @@ const CONFIG_PUT_ALLOWED_ROOT_KEYS = new Set([
   'registri',
   'rete',
   'forzatura',
+  'backup',
   'bolloCe', // ignorato e forzato a IMMUTABLE_BOLLO_CE per retrocompatibilità Vincolo 1
   'operatore',
   '_operatore',
@@ -1008,6 +1013,13 @@ const CONFIG_PUT_SUBKEY_RULES = {
     'https',
   ]),
   forzatura: new Set(['ruoliAutorizzati', 'doppioConsenso']),
+  backup: new Set([
+    'intervalloIntradayMinuti',
+    'maxIntraday',
+    'maxGiornalieri',
+    'maxPreOperazione',
+    'cartellaEsterna',
+  ]),
 };
 
 const USER_POST_ALLOWED_KEYS = new Set([
@@ -1500,8 +1512,18 @@ export function createAppServer({
           : null;
 
       let persistedConfig = draftConfig;
+      let dailySnapshotCreated = false;
       if (shouldSaveState) {
-        await storeSaver(draftState, dataDir);
+        const bkCfg = draftConfig?.backup || appConfig?.backup || {};
+        await storeSaver(draftState, dataDir, {
+          maxBackups: bkCfg.maxGiornalieri ?? 30,
+          intradayIntervalMinutes: bkCfg.intervalloIntradayMinuti ?? 10,
+          maxIntradayBackups: bkCfg.maxIntraday ?? 48,
+          maxPreBackups: bkCfg.maxPreOperazione ?? 20,
+          onDailySnapshotCreated: () => {
+            dailySnapshotCreated = true;
+          },
+        });
       }
       if (shouldSaveConfig) {
         try {
@@ -1529,6 +1551,29 @@ export function createAppServer({
 
       if (queuedAuditEvents.length > 0) {
         await recordAuditEvents(queuedAuditEvents);
+      }
+
+      const extDir = String(appConfig?.backup?.cartellaEsterna || '').trim();
+      const shouldSyncExternalDaily =
+        Boolean(extDir) &&
+        (dailySnapshotCreated ||
+          (shouldSaveState && !hasSuccessfulExternalBackupTodaySync(dataDir, extDir)));
+      if (shouldSyncExternalDaily) {
+        try {
+          await performVerifiedExternalBackup(dataDir, extDir);
+          if (systemAlert?.code === 'EXTERNAL_BACKUP_FAILED') {
+            systemAlert = null;
+          }
+        } catch (extErr) {
+          console.error('[ERRORE COPIA BACKUP ESTERNA]', extErr);
+          systemAlert = {
+            level: 'warning',
+            code: 'EXTERNAL_BACKUP_FAILED',
+            message: `Copia di backup esterna fallita verso "${extDir}": ${extErr.message}. I dati locali sono salvati regolarmente; verifica la disponibilità del percorso esterno.`,
+            externalDir: extDir,
+            timestamp: new Date().toISOString(),
+          };
+        }
       }
 
       if (typeof outcome?.respond === 'function') {
@@ -2993,6 +3038,10 @@ export function createAppServer({
               await fs.promises.mkdir(backupDir, { recursive: true });
               preRestoreBackupFile = `pre_ripristino_${Date.now()}.json`;
               await fs.promises.copyFile(dbFile, path.join(backupDir, preRestoreBackupFile));
+              await rotatePreOperationBackups(dataDir, {
+                now: new Date(),
+                maxPreBackups: appConfig?.backup?.maxPreOperazione ?? 20,
+              });
             }
             for (const k of Object.keys(draftState)) delete draftState[k];
             Object.assign(draftState, imported);
@@ -5235,6 +5284,15 @@ export function createAppServer({
     getConfig() {
       return appConfig;
     },
+    runShutdownExternalBackupSync() {
+      const extDir = String(appConfig?.backup?.cartellaEsterna || '').trim();
+      if (!extDir) return;
+      try {
+        performVerifiedExternalBackupSync(dataDir, extDir);
+      } catch (extErr) {
+        console.error('[ERRORE COPIA BACKUP ESTERNA ALLA CHIUSURA]', extErr.message);
+      }
+    },
     stopBackgroundTimers,
   };
 }
@@ -5561,6 +5619,7 @@ export async function startServer({
 
     server.on('close', () => {
       app.stopBackgroundTimers();
+      app.runShutdownExternalBackupSync();
       instanceLock.releaseSync();
       try {
         if (fs.existsSync(portFile)) fs.unlinkSync(portFile);

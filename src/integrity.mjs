@@ -3,6 +3,7 @@ import path from 'path';
 import { computeQuadratura } from './quadratura.mjs';
 import { computeNetGrams } from './numbers.mjs';
 import { CURRENT_SCHEMA_VERSION } from './migrate.mjs';
+import { readExternalBackupStatusSync } from './store.mjs';
 import {
   verifyAuditChain,
   computeCanonicalRowDigest,
@@ -455,6 +456,30 @@ export async function getSystemStatusInfo({
     diskFreeBytes = null;
   }
 
+  const extMeta = readExternalBackupStatusSync(dataDir);
+  const lastExternalBackupAt = extMeta?.lastSuccessAt || null;
+  const sevenDaysMs = 7 * 24 * 3600 * 1000;
+  let externalBackupStale = true;
+  let externalBackupWarning = null;
+
+  if (!lastExternalBackupAt) {
+    externalBackupStale = true;
+    externalBackupWarning =
+      extMeta?.ok === false && extMeta?.lastError
+        ? `Copia di backup esterna mai completata (ultimo errore: ${extMeta.lastError}).`
+        : 'Copia di backup esterna mai eseguita: configura backup.cartellaEsterna su unità esterna o di rete.';
+  } else {
+    const lastMs = Date.parse(lastExternalBackupAt);
+    const isOlderThan7Days = !Number.isFinite(lastMs) || Date.now() - lastMs > sevenDaysMs;
+    externalBackupStale = isOlderThan7Days;
+    if (extMeta?.ok === false && extMeta?.lastError) {
+      externalBackupWarning = `Ultimo tentativo di copia esterna fallito: ${extMeta.lastError}`;
+    } else if (isOlderThan7Days) {
+      externalBackupWarning =
+        'Attenzione: l’ultima copia di backup esterna risale a più di 7 giorni fa. Verifica il percorso esterno configurato.';
+    }
+  }
+
   return {
     appVersion,
     nodeVersion: process.version,
@@ -464,6 +489,12 @@ export async function getSystemStatusInfo({
     dataDir: path.resolve(dataDir),
     backupsCount,
     latestBackup,
+    lastExternalBackupAt,
+    lastExternalBackupOk: extMeta ? Boolean(extMeta.ok) : null,
+    lastExternalBackupError: extMeta?.lastError || null,
+    externalBackupDir: extMeta?.externalDir || null,
+    externalBackupStale,
+    externalBackupWarning,
     diskFreeBytes,
     diskTotalBytes,
     lastIntegrityReport,

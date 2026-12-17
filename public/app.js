@@ -2468,8 +2468,19 @@ async function renderSystemSection() {
           <strong style="font-size:12px;">${escapeHtml(s.dataDir)}</strong>
         </div>
         <div class="sys-stat-item">
-          <span>Ultimo Backup (${s.backupsCount} disponibili)</span>
+          <span>Ultimo Backup Locale (${s.backupsCount} disponibili)</span>
           <strong style="font-size:12px;">${escapeHtml(lastBk)}</strong>
+        </div>
+        <div class="sys-stat-item">
+          <span>Ultima Copia Esterna Verificata</span>
+          <strong style="font-size:12px;${s.externalBackupWarning ? 'color:#b45309;' : ''}">
+            ${
+              s.lastExternalBackupAt
+                ? escapeHtml(new Date(s.lastExternalBackupAt).toLocaleString('it-IT'))
+                : 'Mai eseguita'
+            }
+            ${s.externalBackupWarning ? `<br><span style="font-weight:500;">⚠️ ${escapeHtml(s.externalBackupWarning)}</span>` : ''}
+          </strong>
         </div>
         <div class="sys-stat-item">
           <span>Esito Ultimo Controllo Integrità</span>
