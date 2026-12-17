@@ -30,6 +30,7 @@ import {
   performVerifiedExternalBackup,
   performVerifiedExternalBackupSync,
   hasSuccessfulExternalBackupTodaySync,
+  isDemoModeRequested,
 } from './store.mjs';
 import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from './migrate.mjs';
 import {
@@ -1307,6 +1308,7 @@ export function createAppServer({
   dataDir = DEFAULT_DATA_DIR,
   isHttps = false,
   insecureHttpLan = false,
+  demo = undefined,
   storeSaver = saveStore,
   configSaver = saveConfig,
   usersSaver = saveUsers,
@@ -1325,7 +1327,7 @@ export function createAppServer({
   });
   const dualConsensus = createDualConsensusManager({ clockFn: forzaturaClockFn });
 
-  const initialLoad = loadStoreWithMeta(dataDir);
+  const initialLoad = loadStoreWithMeta(dataDir, { demo });
   let state = initialLoad.readOnlyCorrupt
     ? initialLoad.state
     : migrateStateObject(initialLoad.state, appConfig);
@@ -1713,8 +1715,11 @@ export function createAppServer({
   const ensureWritableOr409 = (res) => {
     if (readOnlyCorrupt) {
       sendJson(res, 409, {
+        code: systemAlert?.code || 'READ_ONLY_CORRUPT',
         error:
-          'Archivio danneggiato senza backup valido disponibile: scrittura automatica bloccata per non sovrascrivere il file danneggiato. Ripristina un backup JSON.',
+          systemAlert?.code === 'MISSING_ARCHIVE_WITH_HISTORY'
+            ? systemAlert.message
+            : 'Archivio danneggiato senza backup valido disponibile: scrittura automatica bloccata per non sovrascrivere il file danneggiato. Ripristina un backup JSON.',
       });
       return false;
     }
@@ -2771,9 +2776,12 @@ export function createAppServer({
       // API: Get complete state + metadata + quadratura live + config + volumi
       if (req.method === 'GET' && pathname === '/api/state') {
         await startupChainPromise;
-        ensureVolumesAndRowLinks(state, appConfig);
+        if (!readOnlyCorrupt) {
+          ensureVolumesAndRowLinks(state, appConfig);
+        }
         return sendJson(res, 200, {
           ...state,
+          demoMode: Boolean(state?.demoMode || isDemoModeRequested({ demo })),
           config: appConfig,
           volumesSummary: buildVolumesSummary(state, appConfig),
           currentUser: sanitizeUser(getAuthenticatedUser(req)),
@@ -5530,13 +5538,6 @@ export async function startServer({
         );
       }
       insecureHttpLan = true;
-      await auditAppender(dataDir, {
-        utente: 'Sistema',
-        azione: 'AVVIO_HTTP_IN_CHIARO_LAN',
-        motivo:
-          'Avvio server in modalità LAN senza cifratura HTTPS per eccezione esplicita rete.consentiHttpInChiaro=true (fortemente sconsigliata)',
-        dettagli: { host, abilitaLan: Boolean(diskConfig.rete?.abilitaLan) },
-      });
     }
 
     const app = createAppServer({
@@ -5551,6 +5552,16 @@ export async function startServer({
       ...(forzaturaClockFn ? { forzaturaClockFn } : {}),
       ...(forzaturaBackoffMs ? { forzaturaBackoffMs } : {}),
     });
+
+    if (insecureHttpLan) {
+      await auditAppender(dataDir, {
+        utente: 'Sistema',
+        azione: 'AVVIO_HTTP_IN_CHIARO_LAN',
+        motivo:
+          'Avvio server in modalità LAN senza cifratura HTTPS per eccezione esplicita rete.consentiHttpInChiaro=true (fortemente sconsigliata)',
+        dettagli: { host, abilitaLan: Boolean(diskConfig.rete?.abilitaLan) },
+      });
+    }
     const server = useHttps
       ? applyServerTimeouts(https.createServer(tlsCredentials, app.requestHandler))
       : app.server;

@@ -152,7 +152,12 @@ test('2.4 Anagrafiche: aggiunta, disattivazione e divieto eliminazione (409) per
 
 test('2.5 Numerazione CSM con anno (S-001/26), migrazione S-001 -> S-001/26, azzeramento 1° gennaio e tenuta cella', () => {
   const demo = createInitialData();
-  for (const r of demo.csmRows) r.data = '2026-11-30';
+  demo.csmRows = [
+    { id: 'm-1', partita: 'S-001', data: '2026-11-30', specie: 'Vongole Veraci', quantitaIngresso: '1165', caliMorie: '15', pesoConfezionato: '1150' },
+    { id: 'm-2', partita: 'S-002', data: '2026-11-30', specie: 'Ostriche', quantitaIngresso: '300', caliMorie: '4', pesoConfezionato: '296' },
+    { id: 'm-3', partita: 'S-003', data: '2026-11-30', specie: 'Cannelli', quantitaIngresso: '180', caliMorie: '5', pesoConfezionato: '175' },
+    { id: 'm-4', partita: 'S-004', data: '2026-11-30', specie: 'Tartufi', quantitaIngresso: '95', caliMorie: '2', pesoConfezionato: '93' },
+  ];
 
   const migrated = migrateStateObject(demo);
   assert.deepEqual(

@@ -434,8 +434,8 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
     });
 
     try {
-      // 1) Sei postazioni leggono tutte contemporaneamente lo stato iniziale (3 righe demo -> tutte vedono suggerita "004/26")
-      //    e inviano nello stesso istante POST /api/rows/cdm con partita: "004/26" e _autoPartita: true!
+      // 1) Sei postazioni leggono tutte contemporaneamente lo stato iniziale vuoto (tutte vedono suggerita "001/26")
+      //    e inviano nello stesso istante POST /api/rows/cdm con partita: "001/26" e _autoPartita: true!
       const parallelClients = Array.from({ length: 6 }, (_, idx) =>
         fetch(`http://127.0.0.1:${port}/api/rows/cdm`, {
           method: 'POST',
@@ -444,7 +444,7 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
             'X-Operatore': `Postazione-${idx + 1}`,
           },
           body: JSON.stringify({
-            partita: '004/26',
+            partita: '001/26',
             data: '2026-11-28',
             specie: 'Vongole Veraci',
             quantitaIngresso: String(100 + idx * 10),
@@ -461,12 +461,12 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
       const bodies = await Promise.all(responses.map((r) => r.json()));
       const assignedCodes = bodies.map((b) => b.row.partita).sort();
       assert.deepEqual(assignedCodes, [
+        '001/26',
+        '002/26',
+        '003/26',
         '004/26',
         '005/26',
         '006/26',
-        '007/26',
-        '008/26',
-        '009/26',
       ]);
 
       // 2) Test Optimistic Locking (rowVersion): due operatori aprono la stessa riga (rowVersion = 1)

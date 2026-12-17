@@ -358,6 +358,10 @@ function recomputeLocalQuadratura() {
 }
 
 function renderSystemAlert() {
+  const demoBanner = document.getElementById('demoModeBanner');
+  if (demoBanner) {
+    demoBanner.classList.toggle('hidden', !appState?.demoMode);
+  }
   const lanBanner = document.getElementById('lanCleartextBanner');
   if (lanBanner) {
     lanBanner.classList.toggle('hidden', !appState?.insecureHttpLan);

@@ -183,6 +183,7 @@ export function normalizeStoreShape(parsed) {
   if (!Array.isArray(parsed.volumes)) {
     parsed.volumes = [];
   }
+  parsed.demoMode = Boolean(parsed.demoMode);
   syncCatalogsAndFlatArrays(parsed);
   const defaultSettings = createDefaultSettings();
   parsed.settings = {
@@ -235,10 +236,38 @@ function createDefaultSettings() {
   };
 }
 
-export function createInitialData() {
+export function isDemoModeRequested({
+  demo = undefined,
+  argv = process.argv,
+  env = process.env,
+} = {}) {
+  if (typeof demo === 'boolean') return demo;
+  if (Array.isArray(argv) && argv.includes('--demo')) return true;
+  const envVal = String(env?.CLAM_DEMO ?? '').trim().toLowerCase();
+  return envVal === '1' || envVal === 'true';
+}
+
+export function createInitialData({ demo = false } = {}) {
+  const useDemo = Boolean(demo);
+  if (!useDemo) {
+    return {
+      version: 1,
+      demoMode: false,
+      updatedAt: new Date().toISOString(),
+      specie: [...DEFAULT_SPECIE],
+      destinatari: [...DEFAULT_DESTINATARI],
+      duratePredefinite: ['12 ore', '18 ore', '24 ore', '36 ore', '48 ore'],
+      settings: createDefaultSettings(),
+      cdmRows: [],
+      csmRows: [],
+    };
+  }
+
   const today = formatLocalDateYmd(new Date());
+  const yy = today.slice(2, 4);
   return {
     version: 1,
+    demoMode: true,
     updatedAt: new Date().toISOString(),
     specie: [...DEFAULT_SPECIE],
     destinatari: [...DEFAULT_DESTINATARI],
@@ -247,7 +276,7 @@ export function createInitialData() {
     cdmRows: [
       {
         id: crypto.randomUUID(),
-        partita: '001/26',
+        partita: `DEMO-001/${yy}`,
         data: today,
         ddtIngresso: '412',
         ddrIngressoSigla: 'VE',
@@ -262,11 +291,11 @@ export function createInitialData() {
         alCdmNum: '',
         ddrUscitaSigla: 'CL',
         ddrUscitaNum: '501',
-        note: 'Laguna di Chioggia - Zona B',
+        note: '[DEMO] Laguna di Chioggia - Zona B',
       },
       {
         id: crypto.randomUUID(),
-        partita: '002/26',
+        partita: `DEMO-002/${yy}`,
         data: today,
         ddtIngresso: '415',
         ddrIngressoSigla: 'VE',
@@ -281,11 +310,11 @@ export function createInitialData() {
         alCdmNum: '',
         ddrUscitaSigla: 'CL',
         ddrUscitaNum: '502',
-        note: 'Allevamento Adriatico',
+        note: '[DEMO] Allevamento Adriatico',
       },
       {
         id: crypto.randomUUID(),
-        partita: '003/26',
+        partita: `DEMO-003/${yy}`,
         data: today,
         ddtIngresso: '',
         ddrIngressoSigla: 'VE',
@@ -300,29 +329,29 @@ export function createInitialData() {
         alCdmNum: '',
         ddrUscitaSigla: 'CL',
         ddrUscitaNum: '503',
-        note: 'Controllo sanitario regolare',
+        note: '[DEMO] Controllo sanitario regolare',
       },
     ],
     csmRows: [
       {
         id: crypto.randomUUID(),
-        partita: 'S-001',
+        partita: `DEMO-S-001/${yy}`,
         data: today,
         ddtIngresso: '',
         ddrIngressoSigla: 'CL',
         ddrIngressoNum: '501',
-        partitaCdm: '001/26',
+        partitaCdm: `DEMO-001/${yy}`,
         specie: 'Vongole Veraci',
         quantitaIngresso: '1165',
         caliMorie: '15',
         pesoConfezionato: '1150',
         ddtUscita: '1820',
         destinatario: 'Mercato Ittico Chioggia - Box 32',
-        note: 'Retine da 1 Kg e 5 Kg',
+        note: '[DEMO] Retine da 1 Kg e 5 Kg',
       },
       {
         id: crypto.randomUUID(),
-        partita: 'S-002',
+        partita: `DEMO-S-002/${yy}`,
         data: today,
         ddtIngresso: '892',
         ddrIngressoSigla: 'FR',
@@ -334,11 +363,11 @@ export function createInitialData() {
         pesoConfezionato: '296',
         ddtUscita: '1821',
         destinatario: 'Filiale di Bologna - Via P. Canali, 1',
-        note: 'Cassette legno x24',
+        note: '[DEMO] Cassette legno x24',
       },
       {
         id: crypto.randomUUID(),
-        partita: 'S-003',
+        partita: `DEMO-S-003/${yy}`,
         data: today,
         ddtIngresso: '904',
         ddrIngressoSigla: 'VE',
@@ -350,11 +379,11 @@ export function createInitialData() {
         pesoConfezionato: '175',
         ddtUscita: '1822',
         destinatario: 'Filiale di Vicenza c/o Mercato Ortofrutticolo',
-        note: 'Mazzi da 0,5 Kg',
+        note: '[DEMO] Mazzi da 0,5 Kg',
       },
       {
         id: crypto.randomUUID(),
-        partita: 'S-004',
+        partita: `DEMO-S-004/${yy}`,
         data: today,
         ddtIngresso: '910',
         ddrIngressoSigla: 'VE',
@@ -366,7 +395,7 @@ export function createInitialData() {
         pesoConfezionato: '93',
         ddtUscita: '1823',
         destinatario: 'Mercato Ittico Chioggia - Box 32',
-        note: 'Prodotto vivo selezionato',
+        note: '[DEMO] Prodotto vivo selezionato',
       },
     ],
   };
@@ -834,17 +863,66 @@ function estimatePreCorruptionStateFromAuditSync(dataDir) {
   return { hasHistory, cdmIds, csmIds, lastTimestampMs };
 }
 
+function hasExistingAuditOrBackupsSync(dataDir) {
+  if (!fs.existsSync(dataDir)) return false;
+  const entries = fs.readdirSync(dataDir);
+  if (entries.includes('audit.head')) return true;
+
+  const auditFiles = entries.filter(
+    (f) => f === 'audit.log' || /^audit\.seg\.\d{6}\.log$/.test(f)
+  );
+  for (const af of auditFiles) {
+    try {
+      const fullPath = path.join(dataDir, af);
+      const st = fs.statSync(fullPath);
+      if (st.size > 0 && fs.readFileSync(fullPath, 'utf8').trim().length > 0) {
+        return true;
+      }
+    } catch {}
+  }
+
+  const backupDir = path.join(dataDir, 'backup');
+  if (fs.existsSync(backupDir)) {
+    try {
+      const bkFiles = fs.readdirSync(backupDir).filter((f) => f.toLowerCase().endsWith('.json'));
+      if (bkFiles.length > 0) return true;
+    } catch {}
+  }
+  return false;
+}
+
 /**
  * Carica l'archivio restituendo stato e metadati di eventuale ripristino d'emergenza.
  */
-export function loadStoreWithMeta(dataDir = DEFAULT_DATA_DIR) {
+export function loadStoreWithMeta(dataDir = DEFAULT_DATA_DIR, { demo = undefined } = {}) {
   const dbFile = path.join(dataDir, 'archivio_clam.json');
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
   }
 
   if (!fs.existsSync(dbFile)) {
-    const initial = createInitialData();
+    // M5: Se l'archivio manca ma esistono audit.log non vuoto o backup in data/backup/,
+    // NON creare un archivio nuovo: entra in sola lettura con avviso esplicito.
+    if (hasExistingAuditOrBackupsSync(dataDir)) {
+      const alertMsg =
+        'Archivio mancante: ripristina un backup dalla scheda "Stato Sistema". ' +
+        'Sono presenti dati storici (audit.log o backup in data/backup/): la creazione automatica di un nuovo archivio vuoto è bloccata in sola lettura per evitare la perdita accidentale del registro.';
+      console.error(`[ARCHIVIO MANCANTE] ${alertMsg}`);
+      const emptySafe = normalizeStoreShape(createInitialData({ demo: false }));
+      return {
+        state: emptySafe,
+        readOnlyCorrupt: true,
+        systemAlert: {
+          level: 'error',
+          code: 'MISSING_ARCHIVE_WITH_HISTORY',
+          message: alertMsg,
+          timestamp: new Date().toISOString(),
+        },
+      };
+    }
+
+    const useDemo = isDemoModeRequested({ demo });
+    const initial = normalizeStoreShape(createInitialData({ demo: useDemo }));
     atomicWriteTextSync(dbFile, JSON.stringify(initial, null, 2) + '\n');
     return { state: initial, systemAlert: null, readOnlyCorrupt: false };
   }
