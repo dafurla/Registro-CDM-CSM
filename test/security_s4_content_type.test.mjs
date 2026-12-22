@@ -102,6 +102,7 @@ test('S4 API mutanti rifiutano Content-Type non JSON (form HTML / text/plain / a
         headers: {
           Host: `127.0.0.1:${port}`,
           'Content-Type': 'application/json; charset=UTF-8',
+          'X-Operatore': 'Mario Rossi',
           'Content-Length': Buffer.byteLength(validJson),
         },
         body: validJson,

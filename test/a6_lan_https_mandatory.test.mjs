@@ -10,6 +10,7 @@ import { createDefaultConfig, saveConfig } from '../src/config.mjs';
 import { createInitialData, saveStore } from '../src/store.mjs';
 import { validateNewUserPayload, saveUsers } from '../src/auth.mjs';
 import { readAuditEvents } from '../src/audit.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-a6-https-'));
@@ -197,11 +198,13 @@ test('A6 Blocco avvio LAN senza HTTPS, divieto downgrade silenzioso su cert manc
     // 4) PUT /api/config impedisce di salvare LAN+auth senza HTTPS -> 422 con spiegazione
     const cfgLocal = createDefaultConfig();
     await saveConfig(cfgLocal, tmpDir);
+    const UNLOCK_A6 = 'Sblocco-Config-A6-2026!';
+    saveForzaturaUnlockPasswordSync(UNLOCK_A6, { dataDir: tmpDir, updatedBy: 'Admin Locale' });
     const localSrv = await startServer({ startPort: 15430, maxPort: 15435, dataDir: tmpDir, quiet: true });
     try {
       const badCfgSave = await fetch(`http://127.0.0.1:${localSrv.port}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Forzatura-Password': UNLOCK_A6 },
         body: JSON.stringify({
           operatore: 'Admin Locale',
           rete: { abilitaLan: true, https: { abilitato: false } },

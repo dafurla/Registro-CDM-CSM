@@ -112,6 +112,7 @@ test('S3 Anti-CSRF: richieste mutanti o API con Origin/Referer/Sec-Fetch-Site es
           Referer: `http://127.0.0.1:${port}/`,
           'Sec-Fetch-Site': 'same-origin',
           'Content-Type': 'application/json',
+          'X-Operatore': 'Mario Rossi',
         },
         body: rowBody,
       });

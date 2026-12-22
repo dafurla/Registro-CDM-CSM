@@ -116,13 +116,14 @@ test('2.4 Anagrafiche: aggiunta, disattivazione e divieto eliminazione (409) per
       // Tentativo di eliminare "Vongole Veraci" (usata in r1) -> deve rispondere 409!
       const delUsed = await fetch(`http://127.0.0.1:${port}/api/catalogs/specie/${usedSpecie.id}`, {
         method: 'DELETE',
+        headers: { 'X-Operatore': 'Mario Rossi' },
       });
       assert.equal(delUsed.status, 409);
 
       // Disattivazione consentita -> 200 e rimossa dall'elenco attivo `specie`
       const deactRes = await fetch(`http://127.0.0.1:${port}/api/catalogs/specie/${usedSpecie.id}`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Mario Rossi' },
         body: JSON.stringify({ attivo: false }),
       });
       assert.equal(deactRes.status, 200);
@@ -132,7 +133,7 @@ test('2.4 Anagrafiche: aggiunta, disattivazione e divieto eliminazione (409) per
       // Aggiunta di un nuovo destinatario con indirizzo e successiva eliminazione (mai usato -> 200)
       const addDest = await fetch(`http://127.0.0.1:${port}/api/catalogs/destinatari`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Mario Rossi' },
         body: JSON.stringify({ nome: 'Pescheria Test', indirizzo: 'Via Roma 10' }),
       });
       assert.equal(addDest.status, 201);
@@ -140,6 +141,7 @@ test('2.4 Anagrafiche: aggiunta, disattivazione e divieto eliminazione (409) per
 
       const delUnused = await fetch(`http://127.0.0.1:${port}/api/catalogs/destinatari/${addedDest.id}`, {
         method: 'DELETE',
+        headers: { 'X-Operatore': 'Mario Rossi' },
       });
       assert.equal(delUnused.status, 200);
     } finally {

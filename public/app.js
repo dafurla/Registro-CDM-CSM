@@ -93,14 +93,21 @@ function getCurrentOperatore() {
 
 function ensureOperatoreOrAsk() {
   let op = getCurrentOperatore();
-  if (!op) {
-    const entered = prompt('Inserisci il tuo nome (Operatore) per tracciare la registrazione:');
-    if (entered && entered.trim()) {
-      op = entered.trim();
-      localStorage.setItem('clam_operatore', op);
-      const inp = document.getElementById('operatoreInput');
-      if (inp) inp.value = op;
+  while (!op || op.length < 2 || /^operatore$/i.test(op)) {
+    const entered = prompt(
+      'Inserisci il tuo Nome e Cognome reale per tracciare la registrazione (il valore vuoto o generico "Operatore" non è consentito):'
+    );
+    if (!entered) return '';
+    const trimmed = entered.trim();
+    if (!trimmed || trimmed.length < 2 || /^operatore$/i.test(trimmed)) {
+      alert('Inserisci un nome operatore valido (almeno 2 caratteri, diverso da "Operatore").');
+      continue;
     }
+    op = trimmed;
+    localStorage.setItem('clam_operatore', op);
+    const inp = document.getElementById('operatoreInput');
+    if (inp) inp.value = op;
+    break;
   }
   return op;
 }
@@ -263,6 +270,9 @@ async function init() {
   appState = await res.json();
   syncHeaderBrandAndUser();
   refreshDatalists();
+  if (appState?.firstRunWizardNeeded) {
+    document.getElementById('modalFirstRunWizard')?.classList.remove('hidden');
+  }
   renderAll();
   schedulePreviewUpdate(true);
 }
@@ -358,6 +368,10 @@ function recomputeLocalQuadratura() {
 }
 
 function renderSystemAlert() {
+  const unauthBanner = document.getElementById('unauthenticatedBanner');
+  if (unauthBanner) {
+    unauthBanner.classList.toggle('hidden', Boolean(appState?.authEnabled));
+  }
   const demoBanner = document.getElementById('demoModeBanner');
   if (demoBanner) {
     demoBanner.classList.toggle('hidden', !appState?.demoMode);
@@ -2828,11 +2842,13 @@ function renderVenditeCdmModalContent({ preserveForm = false } = {}) {
       const doRemove = async (forcedInfo = null) => {
         const freshRow = (appState?.cdmRows || []).find((r) => r.id === row.id) || row;
         const unlockInfo = forcedInfo || unlockedPrintedRows.get(freshRow.id) || null;
+        const operatore = ensureOperatoreOrAsk();
+        if (!operatore) return;
         const res = await fetch(`/api/rows/cdm/${encodeURIComponent(freshRow.id)}/vendite/${encodeURIComponent(saleId)}`, {
           method: 'DELETE',
           headers: apiRowHeaders(freshRow),
           body: JSON.stringify({
-            operatore: getCurrentOperatore() || 'Operatore',
+            operatore,
             expectedVersion: freshRow.rowVersion || 1,
             ...(unlockInfo?.password
               ? {
@@ -3291,7 +3307,11 @@ function bindGlobalEvents() {
     rowEditTimers.set(
       rowId,
       setTimeout(async () => {
-        const operatore = getCurrentOperatore() || 'Operatore';
+        const operatore = ensureOperatoreOrAsk();
+        if (!operatore) {
+          setSaveStatus('Operatore richiesto', '#fca5a5');
+          return;
+        }
         const sendUpdate = async (extra = {}) => {
           const unlockInfo = unlockedPrintedRows.get(rowId);
           const currentVer = row.rowVersion || 1;
@@ -3950,6 +3970,64 @@ function bindGlobalEvents() {
     await fetch('/api/auth/logout', { method: 'POST' });
     appState = null;
     await checkAuthAndPromptIfNeeded();
+  });
+
+  // Wizard Sicurezza Primo Avvio (M6)
+  document.getElementById('wizardModeSelect')?.addEventListener('change', (e) => {
+    const isEnable = e.target.value === 'enable_auth';
+    document.getElementById('wizardEnableAuthFields')?.classList.toggle('hidden', !isEnable);
+    document.getElementById('wizardDisableAuthFields')?.classList.toggle('hidden', isEnable);
+    document.getElementById('wizardErrorMsg')?.classList.add('hidden');
+  });
+
+  document.getElementById('formFirstRunWizard')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('wizardErrorMsg');
+    errEl?.classList.add('hidden');
+    const mode = document.getElementById('wizardModeSelect')?.value || 'enable_auth';
+    let bodyObj;
+    if (mode === 'enable_auth') {
+      bodyObj = {
+        mode: 'enable_auth',
+        username: (document.getElementById('wizardAdminUsername')?.value || '').trim(),
+        nomeCompleto: (document.getElementById('wizardAdminFullName')?.value || '').trim(),
+        password: document.getElementById('wizardAdminPassword')?.value || '',
+      };
+    } else {
+      const op = (document.getElementById('wizardLocalOperatore')?.value || '').trim();
+      bodyObj = {
+        mode: 'keep_auth_disabled',
+        operatore: op,
+        unlockPassword: document.getElementById('wizardUnlockPassword')?.value || '',
+      };
+      if (op && !/^operatore$/i.test(op)) {
+        localStorage.setItem('clam_operatore', op);
+        const inp = document.getElementById('operatoreInput');
+        if (inp) inp.value = op;
+      }
+    }
+
+    const res = await fetch('/api/security/wizard-choice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      if (errEl) {
+        errEl.textContent = out.error || 'Controlla i campi del wizard.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    document.getElementById('modalFirstRunWizard')?.classList.add('hidden');
+    await reloadFullState();
+    schedulePreviewUpdate(true);
+    showToast(
+      mode === 'enable_auth'
+        ? `✓ Autenticazione attivata — benvenuto ${out.user?.nomeCompleto || ''}!`
+        : '✓ Scelta registrata nell’audit log e credenziale di sblocco configurata.'
+    );
   });
 
   // Audit & Storia Partita (3.3)

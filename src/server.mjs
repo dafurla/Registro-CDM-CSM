@@ -6,6 +6,7 @@ import os from 'os';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { AsyncLocalStorage } from 'async_hooks';
 import { fileURLToPath } from 'url';
 import {
   generateRegisterPdf,
@@ -25,6 +26,7 @@ import {
   normalizeStoreShape,
   syncCatalogsAndFlatArrays,
   formatDestinatarioDisplay,
+  atomicWriteText,
   atomicWriteTextSync,
   rotatePreOperationBackups,
   performVerifiedExternalBackup,
@@ -998,6 +1000,8 @@ const CONFIG_PUT_ALLOWED_ROOT_KEYS = new Set([
   'bolloCe', // ignorato e forzato a IMMUTABLE_BOLLO_CE per retrocompatibilità Vincolo 1
   'operatore',
   '_operatore',
+  '_passwordForzatura',
+  '_dualApprovalId',
 ]);
 
 const CONFIG_PUT_SUBKEY_RULES = {
@@ -1030,6 +1034,8 @@ const USER_POST_ALLOWED_KEYS = new Set([
   'ruolo',
   'operatore',
   '_operatore',
+  '_passwordForzatura',
+  '_dualApprovalId',
 ]);
 
 const USER_PATCH_ALLOWED_KEYS = new Set([
@@ -1039,6 +1045,8 @@ const USER_PATCH_ALLOWED_KEYS = new Set([
   'newPassword',
   'operatore',
   '_operatore',
+  '_passwordForzatura',
+  '_dualApprovalId',
 ]);
 
 function findDisallowedObjectKeys(obj, allowedSet) {
@@ -1271,7 +1279,7 @@ function resolveSafePublicFile(rawPathname) {
   return realCandidate;
 }
 
-function extractOperatore(req, payload = {}) {
+function extractOperatore(req, payload = {}, urlObj = null) {
   const fromBody = sanitizeOperatoreName(payload?.operatore ?? payload?._operatore ?? '');
   if (fromBody) return fromBody;
   const hdr = req.headers['x-operatore'];
@@ -1282,9 +1290,33 @@ function extractOperatore(req, payload = {}) {
     } catch {
       // mantiene il testo grezzo se non è percent-encoded
     }
-    return sanitizeOperatoreName(decoded);
+    const cleanHdr = sanitizeOperatoreName(decoded);
+    if (cleanHdr) return cleanHdr;
+  }
+  if (urlObj && urlObj.searchParams && urlObj.searchParams.has('operatore')) {
+    const cleanQ = sanitizeOperatoreName(urlObj.searchParams.get('operatore') || '');
+    if (cleanQ) return cleanQ;
   }
   return '';
+}
+
+function isGenericOrInvalidUnauthOperatore(name) {
+  const norm = String(name ?? '').trim();
+  return !norm || norm.length < 2 || /^operatore$/i.test(norm);
+}
+
+const WIZARD_STATE_FILE = '.wizard_state.json';
+const requestAuditContext = new AsyncLocalStorage();
+
+function loadWizardStateSync(dataDir) {
+  const p = path.join(dataDir, WIZARD_STATE_FILE);
+  if (!fs.existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function registerOperatoreInList(state, operatore) {
@@ -1320,6 +1352,7 @@ export function createAppServer({
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
   let forzaturaUnlockRecord = loadForzaturaConfigSync(dataDir);
+  let wizardState = loadWizardStateSync(dataDir);
   const authSessions = createAuthSessionManager({ isHttps });
   const forzaturaLimiter = createForzaturaRateLimiter({
     clockFn: forzaturaClockFn,
@@ -1442,10 +1475,14 @@ export function createAppServer({
 
   const recordAuditEvents = async (events) => {
     const list = Array.isArray(events) ? events : [events];
+    const ctx = requestAuditContext.getStore();
+    const defaultVerified = ctx ? Boolean(ctx.isVerified()) : false;
     for (const ev of list) {
       if (!ev) continue;
       pendingAuditQueue.push({
         ...ev,
+        operatoreVerificato:
+          ev.operatoreVerificato !== undefined ? Boolean(ev.operatoreVerificato) : defaultVerified,
         timestamp: ev.timestamp || new Date().toISOString(),
       });
     }
@@ -1653,10 +1690,42 @@ export function createAppServer({
   const getAuthenticatedUser = (req) =>
     isAuthEnabled() ? authSessions.getSessionUser(req, users) : null;
 
-  const resolveOperatore = (req, payload = {}) => {
+  const isFirstRunWizardNeeded = () =>
+    Boolean(!isAuthEnabled() && users.length === 0 && !forzaturaUnlockRecord && !wizardState?.completedAt);
+
+  const resolveOperatore = (req, payload = {}, urlObj = null) => {
     const authUser = getAuthenticatedUser(req);
     if (authUser) return authUser.nomeCompleto || authUser.username;
-    return extractOperatore(req, payload);
+    return extractOperatore(req, payload, urlObj);
+  };
+
+  /**
+   * M6: Nelle operazioni di scrittura con autenticazione disattivata rifiuta un nome operatore vuoto
+   * o generico ("Operatore") rispondendo 422 OPERATORE_OBBLIGATORIO.
+   */
+  const requireValidOperatoreForWrite = (req, res, payload = {}, urlObj = null) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser) {
+      return { ok: true, operatore: authUser.nomeCompleto || authUser.username, verified: true };
+    }
+    if (isAuthEnabled()) {
+      return {
+        ok: true,
+        operatore: extractOperatore(req, payload, urlObj) || 'Amministratore',
+        verified: false,
+      };
+    }
+    const rawOp = extractOperatore(req, payload, urlObj).trim();
+    if (isGenericOrInvalidUnauthOperatore(rawOp)) {
+      sendJson(res, 422, {
+        ok: false,
+        code: 'OPERATORE_OBBLIGATORIO',
+        error:
+          'Con autenticazione disattivata è obbligatorio indicare il nome e cognome reale dell’operatore (almeno 2 caratteri; un valore vuoto o generico "Operatore" non è consentito).',
+      });
+      return { ok: false, operatore: '', verified: false };
+    }
+    return { ok: true, operatore: rawOp, verified: false };
   };
 
   const requireAccess = (req, res, action = 'read') => {
@@ -1741,6 +1810,7 @@ export function createAppServer({
     payload = {},
     rawMotivo = '',
     requireMotivo = true,
+    allowPayloadPasswordField = true,
     scopeKey = 'forzatura',
     registro = null,
     idRiga = null,
@@ -1749,7 +1819,7 @@ export function createAppServer({
     const clientIp = req.socket?.remoteAddress || 'unknown';
     const authActive = isAuthEnabled();
     const authUser = getAuthenticatedUser(req);
-    const operatore = resolveOperatore(req, payload) || 'Operatore';
+    const operatore = resolveOperatore(req, payload) || 'Non identificato';
     const rlKeys = [
       `ip:${clientIp}`,
       authUser ? `user:${authUser.username}` : `op:${operatore.toLowerCase()}`,
@@ -1779,8 +1849,15 @@ export function createAppServer({
       return { ok: false, responded: true };
     }
 
+    const hdrPwd = req.headers['x-forzatura-password'];
     const rawPwd =
-      payload?._passwordForzatura !== undefined ? payload._passwordForzatura : payload?.password;
+      payload?._passwordForzatura !== undefined
+        ? payload._passwordForzatura
+        : typeof hdrPwd === 'string' && hdrPwd.length > 0
+          ? hdrPwd
+          : allowPayloadPasswordField
+            ? payload?.password
+            : '';
     const candidate = typeof rawPwd === 'string' ? rawPwd : '';
 
     if (authActive) {
@@ -1999,7 +2076,7 @@ export function createAppServer({
     };
   };
 
-  const requestHandler = async (req, res) => {
+  const innerRequestHandler = async (req, res) => {
     applySecurityHeaders(res, isHttps);
     try {
       if (typeof req.url !== 'string' || req.url.length > MAX_URL_LENGTH) {
@@ -2044,8 +2121,150 @@ export function createAppServer({
           isHttps,
           insecureHttpLan: Boolean(insecureHttpLan),
           needsBootstrap: isAuthEnabled() && users.length === 0,
+          firstRunWizardNeeded: isFirstRunWizardNeeded(),
           hasAdminUser: users.some((u) => u.ruolo === 'admin' && u.attivo !== false),
           user: sanitizeUser(authUser),
+        });
+      }
+
+      // M6: Wizard di sicurezza al primo avvio (scelta consigliata: attivare autenticazione e creare admin;
+      // scelta alternativa: mantenere auth disattivata registrando esplicitamente l'opzione nell'audit log)
+      if (pathname === '/api/security/wizard-choice' && req.method === 'POST') {
+        const clientIp = req.socket?.remoteAddress || '';
+        if (!isLoopbackAddress(clientIp)) {
+          return sendJson(res, 403, {
+            ok: false,
+            error:
+              'Il wizard di configurazione iniziale è consentito esclusivamente dalla postazione locale (127.0.0.1).',
+          });
+        }
+        const payload = await readJsonObject(req);
+        const mode = String(payload.mode || '').trim();
+
+        if (mode === 'enable_auth') {
+          if (users.length > 0) {
+            return sendJson(res, 409, {
+              ok: false,
+              error: 'Esiste già almeno un utente registrato: accedi o usa le impostazioni amministratore.',
+            });
+          }
+          return await commitMutation(
+            { touchState: false, touchConfig: true, touchUsers: true },
+            async ({ draftConfig, draftUsers, queueAudit, abort }) => {
+              if (draftUsers.length > 0) {
+                return abort(sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' }));
+              }
+              const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, draftUsers);
+              if (!val.ok) return abort(sendJson(res, 422, { ok: false, error: val.error }));
+
+              draftUsers.push(val.user);
+              draftConfig.rete = {
+                ...(draftConfig.rete || {}),
+                richiediAutenticazione: true,
+              };
+
+              const nextWiz = {
+                completedAt: new Date().toISOString(),
+                mode: 'enable_auth',
+                operatore: val.user.nomeCompleto,
+              };
+              await atomicWriteText(
+                path.join(dataDir, WIZARD_STATE_FILE),
+                JSON.stringify(nextWiz, null, 2) + '\n'
+              );
+
+              queueAudit({
+                utente: val.user.nomeCompleto,
+                azione: 'WIZARD_ATTIVAZIONE_AUTENTICAZIONE',
+                operatoreVerificato: true,
+                dettagli: { username: val.user.username, ruolo: 'admin' },
+              });
+
+              return {
+                afterCommit: () => {
+                  wizardState = nextWiz;
+                },
+                respond: () => {
+                  const sess = authSessions.createSession(
+                    val.user.id,
+                    draftConfig.rete?.sessioneDurataOre || 12
+                  );
+                  res.writeHead(201, {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
+                    'Cache-Control': 'no-store',
+                  });
+                  return res.end(
+                    JSON.stringify({
+                      ok: true,
+                      authEnabled: true,
+                      user: sanitizeUser(val.user),
+                    })
+                  );
+                },
+              };
+            }
+          );
+        }
+
+        if (mode === 'keep_auth_disabled') {
+          if (isAuthEnabled()) {
+            return sendJson(res, 409, {
+              ok: false,
+              error: 'L’autenticazione è già attiva: per modificarla utilizza la configurazione amministratore.',
+            });
+          }
+          const opCheck = requireValidOperatoreForWrite(req, res, payload);
+          if (!opCheck.ok) return;
+
+          if (payload.unlockPassword !== undefined && String(payload.unlockPassword).length > 0) {
+            if (!forzaturaUnlockRecord) {
+              const unlockVal = validateUnlockPasswordChoice(payload.unlockPassword);
+              if (!unlockVal.ok) {
+                return sendJson(res, 422, { ok: false, error: unlockVal.error });
+              }
+              const rec = await saveForzaturaUnlockPassword(payload.unlockPassword, {
+                dataDir,
+                updatedBy: opCheck.operatore,
+              });
+              forzaturaUnlockRecord = rec;
+            }
+          }
+
+          const nextWiz = {
+            completedAt: new Date().toISOString(),
+            mode: 'keep_auth_disabled',
+            operatore: opCheck.operatore,
+          };
+          await atomicWriteText(
+            path.join(dataDir, WIZARD_STATE_FILE),
+            JSON.stringify(nextWiz, null, 2) + '\n'
+          );
+          wizardState = nextWiz;
+
+          await recordAuditEvents({
+            utente: opCheck.operatore,
+            azione: 'SCELTA_AUTH_DISATTIVATA',
+            operatoreVerificato: false,
+            motivo:
+              'Scelta esplicita al wizard di primo avvio di mantenere l’autenticazione utenti disattivata su postazione locale',
+            dettagli: {
+              ip: clientIp,
+              forzaturaConfigured: Boolean(forzaturaUnlockRecord),
+            },
+          });
+
+          return sendJson(res, 200, {
+            ok: true,
+            authEnabled: false,
+            firstRunWizardNeeded: false,
+            forzaturaConfigured: Boolean(forzaturaUnlockRecord),
+          });
+        }
+
+        return sendJson(res, 400, {
+          ok: false,
+          error: "Modalità wizard non valida (atteso 'enable_auth' oppure 'keep_auth_disabled').",
         });
       }
 
@@ -2405,6 +2624,17 @@ export function createAppServer({
         if (req.method === 'PUT') {
           if (!requireAccess(req, res, 'admin').ok) return;
           const payload = await readJsonObject(req);
+          if (!isAuthEnabled()) {
+            const cfgAuth = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload,
+              requireMotivo: false,
+              scopeKey: 'config:put',
+            });
+            if (!cfgAuth.ok) return;
+            cfgAuth.consumeDualApproval();
+          }
           const badCfgKeys = validateConfigWhitelistKeys(payload);
           if (badCfgKeys.length > 0) {
             return sendJson(res, 422, {
@@ -2414,6 +2644,8 @@ export function createAppServer({
               error: `Campi di sistema o non ammessi nella configurazione: ${badCfgKeys.join(', ')}.`,
             });
           }
+          const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+          if (!opCheck.ok) return;
           const val = validateAndNormalizeConfig(payload, appConfig);
           if (!val.ok) {
             return sendJson(res, 422, {
@@ -2431,7 +2663,7 @@ export function createAppServer({
                 'Prima di attivare l’accesso LAN o l’autenticazione, crea almeno un utente con ruolo Amministratore nella sezione Utenti.',
             });
           }
-          const operatore = resolveOperatore(req, payload) || 'Amministratore';
+          const operatore = opCheck.operatore;
           return await commitMutation(
             { touchState: !readOnlyCorrupt, touchConfig: true },
             async ({ draftState, draftConfig, queueAudit, skipSave }) => {
@@ -2479,14 +2711,38 @@ export function createAppServer({
         }
       }
 
-      // --- API GESTIONE UTENTI E RUOLI (3.5) ---
+      // --- API GESTIONE UTENTI E RUOLI (3.5 + M6) ---
       if (pathname === '/api/users') {
         if (!requireAccess(req, res, 'admin').ok) return;
         if (req.method === 'GET') {
+          if (!isAuthEnabled()) {
+            const usrGetAuth = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload: {},
+              requireMotivo: false,
+              allowPayloadPasswordField: false,
+              scopeKey: 'users:get',
+            });
+            if (!usrGetAuth.ok) return;
+            usrGetAuth.consumeDualApproval();
+          }
           return sendJson(res, 200, { ok: true, users: users.map(sanitizeUser) });
         }
         if (req.method === 'POST') {
           const payload = await readJsonObject(req);
+          if (!isAuthEnabled()) {
+            const usrPostAuth = await authorizeForzaturaOperation({
+              req,
+              res,
+              payload,
+              requireMotivo: false,
+              allowPayloadPasswordField: false,
+              scopeKey: 'users:post',
+            });
+            if (!usrPostAuth.ok) return;
+            usrPostAuth.consumeDualApproval();
+          }
           const badUserKeys = findDisallowedObjectKeys(payload, USER_POST_ALLOWED_KEYS);
           if (badUserKeys.length > 0) {
             return sendJson(res, 422, {
@@ -2496,7 +2752,9 @@ export function createAppServer({
               error: `Campi non ammessi nella creazione utente: ${badUserKeys.join(', ')}.`,
             });
           }
-          const operatore = resolveOperatore(req, payload) || 'Amministratore';
+          const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+          if (!opCheck.ok) return;
+          const operatore = opCheck.operatore;
 
           return await commitMutation(
             { touchState: false, touchUsers: true },
@@ -2527,6 +2785,18 @@ export function createAppServer({
         if (!requireAccess(req, res, 'admin').ok) return;
         const targetId = userItemMatch[1];
         const patch = await readJsonObject(req);
+        if (!isAuthEnabled()) {
+          const usrPatchAuth = await authorizeForzaturaOperation({
+            req,
+            res,
+            payload: patch,
+            requireMotivo: false,
+            allowPayloadPasswordField: false,
+            scopeKey: `users:patch:${targetId}`,
+          });
+          if (!usrPatchAuth.ok) return;
+          usrPatchAuth.consumeDualApproval();
+        }
         const badPatchKeys = findDisallowedObjectKeys(patch, USER_PATCH_ALLOWED_KEYS);
         if (badPatchKeys.length > 0) {
           return sendJson(res, 422, {
@@ -2543,7 +2813,9 @@ export function createAppServer({
             error: `Ruolo utente non valido: "${String(patch.ruolo)}".`,
           });
         }
-        const operatore = resolveOperatore(req, patch) || 'Amministratore';
+        const opCheck = requireValidOperatoreForWrite(req, res, patch, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
 
         return await commitMutation(
           { touchState: false, touchUsers: true },
@@ -2656,7 +2928,9 @@ export function createAppServer({
             error: "Modalità di numerazione non valida (ammessi 'riparti_da_1' oppure 'continua').",
           });
         }
-        const operatore = resolveOperatore(req, payload) || 'Operatore';
+        const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
 
         return await commitMutation(
           { touchState: true, touchConfig: true },
@@ -2708,7 +2982,9 @@ export function createAppServer({
         if (!requireAccess(req, res, 'admin').ok) return;
         const volId = volStatusMatch[1];
         const payload = await readJsonObject(req);
-        const operatore = resolveOperatore(req, payload) || 'Amministratore';
+        const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           const vol = getVolumeById(draftState, volId);
@@ -2786,6 +3062,7 @@ export function createAppServer({
           volumesSummary: buildVolumesSummary(state, appConfig),
           currentUser: sanitizeUser(getAuthenticatedUser(req)),
           authEnabled: isAuthEnabled(),
+          firstRunWizardNeeded: isFirstRunWizardNeeded(),
           isHttps,
           insecureHttpLan: Boolean(insecureHttpLan),
           forzaturaConfigured: Boolean(forzaturaUnlockRecord),
@@ -2989,7 +3266,6 @@ export function createAppServer({
             : canonicalJsonStringify(archiveSourceObj)
         );
 
-        const operatore = resolveOperatore(req, bodyObj) || 'Operatore';
         let preRestoreBackupFile = null;
         let tempCorruptCopyPath = null;
         return await commitMutation(
@@ -3015,6 +3291,9 @@ export function createAppServer({
               scopeKey: `restore:${sourceName}:${archiveSha256.slice(0, 16)}`,
             });
             if (!reauthRes.ok) return abort();
+            const opRestoreCheck = requireValidOperatoreForWrite(req, res, bodyObj, urlObj);
+            if (!opRestoreCheck.ok) return abort();
+            const operatore = opRestoreCheck.operatore;
 
             // 2) Se il ripristino rimuove o modifica righe già stampate su registro ufficiale, serve forzatura esplicita con motivo >= 15 car.
             if (altersPrinted && !explicitForcePrinted) {
@@ -3136,7 +3415,9 @@ export function createAppServer({
             error: `Campi di sistema o non ammessi in PUT /api/state: ${badStateKeys.join(', ')}.`,
           });
         }
-        const operatore = resolveOperatore(req, patch) || 'Operatore';
+        const opCheck = requireValidOperatoreForWrite(req, res, patch, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit }) => {
           registerOperatoreInList(draftState, operatore);
           if (Array.isArray(patch.specie)) draftState.specie = patch.specie;
@@ -3175,7 +3456,9 @@ export function createAppServer({
         if (!requireAccess(req, res, 'admin').ok) return;
         const catType = catCollectionMatch[1];
         const payload = await readJsonObject(req);
-        const operatore = resolveOperatore(req, payload) || 'Operatore';
+        const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           syncCatalogsAndFlatArrays(draftState);
@@ -3250,7 +3533,9 @@ export function createAppServer({
         if (!requireAccess(req, res, 'admin').ok) return;
         const [, catType, itemId] = catItemMatch;
         const patch = req.method === 'PATCH' ? await readJsonObject(req) : null;
-        const operatore = resolveOperatore(req, patch || {}) || 'Operatore';
+        const opCheck = requireValidOperatoreForWrite(req, res, patch || {}, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           syncCatalogsAndFlatArrays(draftState);
@@ -3325,7 +3610,9 @@ export function createAppServer({
             error: `Campi di sistema o non ammessi nell'inserimento riga ${type.toUpperCase()}: ${badPostKeys.join(', ')}.`,
           });
         }
-        const operatore = resolveOperatore(req, payload) || 'Operatore';
+        const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           ensureVolumesAndRowLinks(draftState, appConfig);
@@ -3726,36 +4013,34 @@ export function createAppServer({
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
         const payload = await readJsonObject(req);
-        const operatore = resolveOperatore(req, payload);
         const motivo = String(payload.motivo || '').trim();
-
-        if (!operatore) {
-          return sendJson(res, 400, { error: "Inserisci il nome dell'operatore che esegue lo storno." });
-        }
-        if (motivo.length < 3) {
-          return sendJson(res, 400, {
-            error: "Inserisci il motivo obbligatorio dell'annullamento (almeno 3 caratteri).",
-          });
-        }
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           ensureVolumesAndRowLinks(draftState, appConfig);
           const idx = draftState[listKey].findIndex((r) => r.id === id);
           if (idx === -1) return abort(sendJson(res, 404, { error: 'Riga non trovata' }));
           const existing = draftState[listKey][idx];
-
           const rowVol = getVolumeById(draftState, existing.volumeId);
           if (rowVol && rowVol.stato !== 'aperto') {
             return abort(
               sendJson(res, 409, {
                 code: 'VOLUME_CHIUSO',
-                error: `Impossibile stornare: la riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) di sola lettura.`,
+                error: `La riga appartiene a un volume ${rowVol.stato} (Registro ${type.toUpperCase()} n° ${rowVol.numero}) ed è di sola lettura.`,
               })
             );
           }
-
           if (!verifyMandatoryRowVersion(req, res, payload, existing, urlObj)) {
             return abort();
+          }
+          const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+          if (!opCheck.ok) return abort();
+          const operatore = opCheck.operatore;
+          if (motivo.length < 3) {
+            return abort(
+              sendJson(res, 400, {
+                error: "Inserisci il motivo obbligatorio dell'annullamento (almeno 3 caratteri).",
+              })
+            );
           }
 
           if (existing.stato === 'ANNULLATA') {
@@ -3910,7 +4195,6 @@ export function createAppServer({
 
         if (req.method === 'DELETE') {
           const payload = await readJsonObject(req, { optional: true });
-          const operatore = resolveOperatore(req, payload) || 'Operatore';
 
           return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
             ensureVolumesAndRowLinks(draftState, appConfig);
@@ -3973,6 +4257,10 @@ export function createAppServer({
               }
             }
 
+            const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+            if (!opCheck.ok) return abort();
+            const operatore = opCheck.operatore;
+
             const prima = structuredClone(existing);
             const prevRowId = idx > 0 ? draftState[listKey][idx - 1].id : null;
             draftState[listKey].splice(idx, 1);
@@ -4028,7 +4316,6 @@ export function createAppServer({
               error: `Campi di sistema o non ammessi nella modifica riga ${type.toUpperCase()}: ${badPutKeys.join(', ')}. Le vendite dirette si modificano solo dalle rotte /vendite.`,
             });
           }
-          const operatore = resolveOperatore(req, payload) || 'Operatore';
 
           return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
             ensureVolumesAndRowLinks(draftState, appConfig);
@@ -4082,6 +4369,10 @@ export function createAppServer({
               if (!printedPutAuth.ok) return abort();
               printedPutAuth.consumeDualApproval();
             }
+
+            const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+            if (!opCheck.ok) return abort();
+            const operatore = opCheck.operatore;
 
             const whitelistedInput = buildWhitelistedRowInput(type, payload, existing);
             const valRes = validateAndNormalizeRow(type, whitelistedInput, draftState[listKey], {
@@ -4284,7 +4575,6 @@ export function createAppServer({
             error: `Campi di sistema o non ammessi nella vendita diretta: ${badSaleKeys.join(', ')}.`,
           });
         }
-        const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           ensureVolumesAndRowLinks(draftState, appConfig);
@@ -4304,6 +4594,9 @@ export function createAppServer({
           if (!verifyMandatoryRowVersion(req, res, payload, cdmRow, urlObj)) {
             return abort();
           }
+          const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+          if (!opCheck.ok) return abort();
+          const operatore = opCheck.operatore;
           if (cdmRow.stato === 'ANNULLATA') {
             return abort(sendJson(res, 409, { error: 'Impossibile registrare vendite su una riga CDM annullata.' }));
           }
@@ -4464,7 +4757,6 @@ export function createAppServer({
         if (!requireAccess(req, res, 'write_cdm').ok) return;
         const [, cdmId, saleId] = venditeDelMatch;
         const payload = await readJsonObject(req, { optional: true });
-        const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           ensureVolumesAndRowLinks(draftState, appConfig);
@@ -4483,6 +4775,9 @@ export function createAppServer({
           if (!verifyMandatoryRowVersion(req, res, payload, cdmRow, urlObj)) {
             return abort();
           }
+          const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+          if (!opCheck.ok) return abort();
+          const operatore = opCheck.operatore;
 
           let printedDelSaleAuth = null;
           if (cdmRow.stampata === true) {
@@ -4555,7 +4850,6 @@ export function createAppServer({
         if (!requireAccess(req, res, 'write_csm').ok) return;
         const cdmId = transferMatch[1];
         const payload = await readJsonObject(req, { optional: true });
-        const operatore = resolveOperatore(req, payload) || 'Operatore';
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
           ensureVolumesAndRowLinks(draftState, appConfig);
@@ -4587,6 +4881,9 @@ export function createAppServer({
           if (!verifyMandatoryRowVersion(req, res, payload, cdmRow, urlObj)) {
             return abort();
           }
+          const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+          if (!opCheck.ok) return abort();
+          const operatore = opCheck.operatore;
           if (cdmRow.stato === 'ANNULLATA') {
             return abort(
               sendJson(res, 409, {
@@ -4789,12 +5086,11 @@ export function createAppServer({
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
         const payload = await readJsonObject(req);
-        const operatore = resolveOperatore(req, payload);
+        const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
         const rowIds = Array.isArray(payload.rowIds) ? payload.rowIds : [];
 
-        if (!operatore) {
-          return sendJson(res, 400, { error: "Inserisci il nome dell'operatore per confermare la stampa." });
-        }
         if (rowIds.length === 0) {
           return sendJson(res, 400, { error: 'Nessuna riga selezionata da marcare come stampata.' });
         }
@@ -4917,13 +5213,9 @@ export function createAppServer({
         if (!requireAccess(req, res, type === 'cdm' ? 'write_cdm' : 'write_csm').ok) return;
         const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
         const payload = await readJsonObject(req);
-        const operatore = resolveOperatore(req, payload);
         const motivo = String(payload.motivo || 'Ristampa riga su modulo').trim();
         const rowIds = Array.isArray(payload.rowIds) ? payload.rowIds.filter(Boolean) : [];
 
-        if (!operatore) {
-          return sendJson(res, 400, { error: "Inserisci il nome dell'operatore per autorizzare la ristampa." });
-        }
         if (rowIds.length === 0) {
           return sendJson(res, 400, { error: 'Specifica almeno una riga da ristampare.' });
         }
@@ -4940,6 +5232,9 @@ export function createAppServer({
           }
           targetPartite.push(targetRow.partita);
         }
+        const opCheck = requireValidOperatoreForWrite(req, res, payload, urlObj);
+        if (!opCheck.ok) return;
+        const operatore = opCheck.operatore;
 
         await recordAuditEvents({
           utente: operatore,
@@ -5278,6 +5573,12 @@ export function createAppServer({
       }
     }
   };
+
+  const requestHandler = (req, res) =>
+    requestAuditContext.run(
+      { isVerified: () => Boolean(isAuthEnabled() && getAuthenticatedUser(req)) },
+      () => innerRequestHandler(req, res)
+    );
 
   return {
     requestHandler,

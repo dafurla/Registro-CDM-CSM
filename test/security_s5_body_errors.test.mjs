@@ -71,7 +71,7 @@ test('S5 JSON malformato, radice non-oggetto, prototype pollution, payload ecces
       // 5) Anti-prototype-pollution: chiavi __proto__, constructor, prototype ignorate senza inquinare Object.prototype
       const protoRes = await fetch(`${base}/api/rows/cdm`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Mario Rossi' },
         body: '{"data":"2026-11-20","specie":"Cozze","quantitaIngresso":"100","caliMorie":"0","__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}}}',
       });
       assert.equal(protoRes.status, 201);

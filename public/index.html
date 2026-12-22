@@ -90,6 +90,12 @@
     </div>
   </header>
 
+  <div id="unauthenticatedBanner" class="system-alert hidden" role="status">
+    <div class="system-alert-text">
+      🔓 <strong>Accesso non protetto – operatore non verificato:</strong> l’autenticazione utenti è disattivata su questa postazione locale. Il nome operatore è autodichiarato; le operazioni amministrative richiedono la credenziale di sblocco.
+    </div>
+  </div>
+
   <div id="demoModeBanner" class="system-alert hidden" role="alert">
     <div class="system-alert-text">
       🧪 <strong>MODALITÀ DEMO ATTIVA:</strong> l’archivio contiene partite dimostrative contrassegnate con <strong>DEMO</strong>. Non utilizzare questa istanza come registro sanitario ufficiale.
@@ -994,6 +1000,56 @@
 
       <h4 style="margin:0 0 6px;font-size:12.5px;color:#0c2d48;">Elenco Uscite Registrate su questa Partita / Lotto CDM</h4>
       <div id="venditeCdmListWrap" class="audit-list-wrap" style="max-height:220px;padding:8px;"></div>
+    </div>
+  </div>
+
+  <!-- Modal Wizard Sicurezza Primo Avvio (M6) -->
+  <div class="modal-backdrop hidden" id="modalFirstRunWizard">
+    <div class="modal-card" style="max-width:560px;">
+      <h3 style="margin:0 0 6px;">🛡️ Configurazione Sicurezza al Primo Avvio</h3>
+      <p class="muted" style="font-size:12.5px;margin:0 0 12px;">
+        Per garantire la tracciabilità sanitaria degli operatori sui registri CDM/CSM è <strong>consigliato attivare subito l’autenticazione utenti</strong> creando il primo Amministratore.
+      </p>
+      <form id="formFirstRunWizard">
+        <div class="field-group" style="margin-bottom:10px;">
+          <label for="wizardModeSelect">Modalità di protezione *</label>
+          <select id="wizardModeSelect">
+            <option value="enable_auth" selected>✅ Attiva autenticazione e crea Amministratore (Consigliato)</option>
+            <option value="keep_auth_disabled">⚠️ Mantieni autenticazione disattivata in locale (scelta registrata in Audit)</option>
+          </select>
+        </div>
+
+        <div id="wizardEnableAuthFields">
+          <div class="field-group" style="margin-bottom:8px;">
+            <label for="wizardAdminUsername">Username Amministratore *</label>
+            <input type="text" id="wizardAdminUsername" placeholder="Es. admin_clam" autocomplete="username" />
+          </div>
+          <div class="field-group" style="margin-bottom:8px;">
+            <label for="wizardAdminFullName">Nome e Cognome Amministratore *</label>
+            <input type="text" id="wizardAdminFullName" placeholder="Es. Mario Rossi" />
+          </div>
+          <div class="field-group" style="margin-bottom:8px;">
+            <label for="wizardAdminPassword">Password Amministratore *</label>
+            <input type="password" id="wizardAdminPassword" placeholder="Almeno 12 caratteri consigliati" autocomplete="new-password" />
+          </div>
+        </div>
+
+        <div id="wizardDisableAuthFields" class="hidden">
+          <div class="field-group" style="margin-bottom:8px;">
+            <label for="wizardLocalOperatore">Nome e Cognome Responsabile (registrato in Audit) *</label>
+            <input type="text" id="wizardLocalOperatore" placeholder="Es. Mario Rossi (mai generico 'Operatore')" />
+          </div>
+          <div class="field-group" style="margin-bottom:8px;">
+            <label for="wizardUnlockPassword">Credenziale amministrativa di sblocco locale (min. 10 caratteri) *</label>
+            <input type="password" id="wizardUnlockPassword" placeholder="Necessaria per backup, impostazioni e forzature" autocomplete="new-password" />
+          </div>
+        </div>
+
+        <div id="wizardErrorMsg" class="field-msg error hidden" style="margin-top:6px;"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+          <button type="submit" class="btn btn-primary">Conferma Configurazione Iniziale</button>
+        </div>
+      </form>
     </div>
   </div>
 

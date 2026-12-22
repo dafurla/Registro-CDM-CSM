@@ -8,6 +8,7 @@ import { startServer } from '../src/server.mjs';
 import { loadStoreWithMeta, saveStore } from '../src/store.mjs';
 import { readAuditEvents } from '../src/audit.mjs';
 import { IMMUTABLE_BOLLO_CE, loadConfigSync, saveConfig } from '../src/config.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-f3-all-'));
@@ -38,7 +39,9 @@ function inflatePdfStreams(pdfBuf) {
 
 test('3.1 Configurazione azienda e frontespizio: data/config.json, bollo UE IT/41 CDM immutabile, N° PAGINE automatico e Soluzione A Veterinario con Audit', async () => {
   const tmpDir = makeTempDir();
+  const UNLOCK_F3 = 'Sblocco-Config-F3-2026!';
   try {
+    saveForzaturaUnlockPasswordSync(UNLOCK_F3, { dataDir: tmpDir, updatedBy: 'Admin Test' });
     const { server, port } = await startServer({
       startPort: 14900,
       maxPort: 14910,
@@ -56,7 +59,11 @@ test('3.1 Configurazione azienda e frontespizio: data/config.json, bollo UE IT/4
       // Validazione errori su campi mancanti (422)
       const badRes = await fetch(`http://127.0.0.1:${port}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Operatore': 'Admin Test',
+          'X-Forzatura-Password': UNLOCK_F3,
+        },
         body: JSON.stringify({ azienda: { ragioneSociale: '' } }),
       });
       assert.equal(badRes.status, 422);
@@ -64,7 +71,11 @@ test('3.1 Configurazione azienda e frontespizio: data/config.json, bollo UE IT/4
       // Modifica valida (veterinario personalizzato + volume CDM da 60 pagine + tentativo di alterare bolloCe che deve restare UE IT/41 CDM)
       const putRes = await fetch(`http://127.0.0.1:${port}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Admin Test' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Operatore': 'Admin Test',
+          'X-Forzatura-Password': UNLOCK_F3,
+        },
         body: JSON.stringify({
           bolloCe: 'TENTATIVO_MODIFICA_BOLLO',
           azienda: {

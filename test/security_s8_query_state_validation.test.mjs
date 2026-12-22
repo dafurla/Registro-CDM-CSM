@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../src/server.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-sec-s8-'));
@@ -15,7 +16,9 @@ function closeServer(srv) {
 
 test('S8 Validazione URL lunghi, parametri numerici NaN/Infinity su PDF/quadratura/volumi, struttura PUT /api/state e lanBindHost', async () => {
   const tmpDir = makeTempDir();
+  const UNLOCK_S8 = 'Sblocco-Config-S8-2026!';
   try {
+    saveForzaturaUnlockPasswordSync(UNLOCK_S8, { dataDir: tmpDir, updatedBy: 'Admin Test' });
     const { server, port } = await startServer({ startPort: 15260, maxPort: 15270, dataDir: tmpDir, quiet: true });
     try {
       const base = `http://127.0.0.1:${port}`;
@@ -82,7 +85,11 @@ test('S8 Validazione URL lunghi, parametri numerici NaN/Infinity su PDF/quadratu
       // 5) PUT /api/config con lanBindHost non-IP -> 422 (errore validazione configurazione)
       const badCfg = await fetch(`${base}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Operatore': 'Admin Test',
+          'X-Forzatura-Password': UNLOCK_S8,
+        },
         body: JSON.stringify({ rete: { lanBindHost: 'dominio-non-ip.example' } }),
       });
       assert.equal(badCfg.status, 422);
