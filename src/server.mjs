@@ -37,6 +37,7 @@ import {
   isDemoModeRequested,
 } from './store.mjs';
 import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from './migrate.mjs';
+import { APP_VERSION as PKG_VERSION } from './version.mjs';
 import {
   appendAuditEvent,
   appendAuditEventSync,
@@ -130,14 +131,6 @@ const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 const DEFAULT_DATA_DIR = process.env.CLAM_DATA_DIR
   ? path.resolve(process.env.CLAM_DATA_DIR)
   : path.resolve(__dirname, '..', 'data');
-const PKG_VERSION = (() => {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
-    return pkg.version || '1.0.0';
-  } catch {
-    return '1.0.0';
-  }
-})();
 const DEFAULT_PORT = Number(process.env.PORT) || 3456;
 const DEFAULT_MAX_PORT = process.env.MAX_PORT
   ? Number(process.env.MAX_PORT)
@@ -3847,7 +3840,9 @@ export function createAppServer({
         const operatore = opCheck.operatore;
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
-          syncCatalogsAndFlatArrays(draftState);
+          if (!draftState.catalogs || !Array.isArray(draftState.catalogs[catType])) {
+            syncCatalogsAndFlatArrays(draftState);
+          }
           const list = draftState.catalogs[catType];
           let newItem = null;
 
@@ -3924,7 +3919,9 @@ export function createAppServer({
         const operatore = opCheck.operatore;
 
         return await commitMutation({ touchState: true }, async ({ draftState, queueAudit, abort }) => {
-          syncCatalogsAndFlatArrays(draftState);
+          if (!draftState.catalogs || !Array.isArray(draftState.catalogs[catType])) {
+            syncCatalogsAndFlatArrays(draftState);
+          }
           const list = draftState.catalogs[catType];
           const idx = list.findIndex((x) => x.id === itemId);
           if (idx === -1) return abort(sendJson(res, 404, { error: 'Voce anagrafica non trovata.' }));
@@ -4354,9 +4351,10 @@ export function createAppServer({
             };
           }
 
-          syncCatalogsAndFlatArrays(draftState);
-          if (newRow.specie && !draftState.catalogs.specie.some((s) => s.nome.toLowerCase() === newRow.specie.toLowerCase())) {
-            draftState.catalogs.specie.push({ id: crypto.randomUUID(), nome: newRow.specie, attivo: true });
+          if (draftState.catalogs && typeof draftState.catalogs === 'object') {
+            if (Array.isArray(draftState.catalogs.specie) && newRow.specie && !draftState.catalogs.specie.some((s) => s.nome.toLowerCase() === newRow.specie.toLowerCase())) {
+              draftState.catalogs.specie.push({ id: crypto.randomUUID(), nome: newRow.specie, attivo: true });
+            }
           }
           const destCandidates = [];
           if (type === 'csm' && newRow.destinatario) destCandidates.push(newRow.destinatario);
@@ -4365,25 +4363,28 @@ export function createAppServer({
               if (v?.destinatario) destCandidates.push(v.destinatario);
             }
           }
-          for (const dRaw of destCandidates) {
-            if (
-              dRaw &&
-              !draftState.catalogs.destinatari.some(
-                (d) => formatDestinatarioDisplay(d).toLowerCase() === dRaw.toLowerCase()
-              )
-            ) {
-              const dashIdx = dRaw.indexOf(' - ');
-              draftState.catalogs.destinatari.push({
-                id: crypto.randomUUID(),
-                nome: dashIdx !== -1 ? dRaw.slice(0, dashIdx).trim() : dRaw,
-                indirizzo: dashIdx !== -1 ? dRaw.slice(dashIdx + 3).trim() : '',
-                attivo: true,
-              });
+          if (Array.isArray(draftState.catalogs?.destinatari)) {
+            for (const dRaw of destCandidates) {
+              if (
+                dRaw &&
+                !draftState.catalogs.destinatari.some(
+                  (d) => formatDestinatarioDisplay(d).toLowerCase() === dRaw.toLowerCase()
+                )
+              ) {
+                const dashIdx = dRaw.indexOf(' - ');
+                draftState.catalogs.destinatari.push({
+                  id: crypto.randomUUID(),
+                  nome: dashIdx !== -1 ? dRaw.slice(0, dashIdx).trim() : dRaw,
+                  indirizzo: dashIdx !== -1 ? dRaw.slice(dashIdx + 3).trim() : '',
+                  attivo: true,
+                });
+              }
             }
           }
           if (
             type === 'cdm' &&
             newRow.zonaProduzione &&
+            Array.isArray(draftState.catalogs?.fornitoriZone) &&
             !draftState.catalogs.fornitoriZone.some((z) => z.zona.toLowerCase() === newRow.zonaProduzione.toLowerCase())
           ) {
             draftState.catalogs.fornitoriZone.push({
@@ -4394,10 +4395,12 @@ export function createAppServer({
               attivo: true,
             });
           }
-          for (const sigVal of [newRow.ddrIngressoSigla, newRow.ddrUscitaSigla]) {
-            const cleanSig = String(sigVal || '').trim().toUpperCase();
-            if (cleanSig && !draftState.catalogs.sigleDdr.some((x) => x.sigla.toLowerCase() === cleanSig.toLowerCase())) {
-              draftState.catalogs.sigleDdr.push({ id: crypto.randomUUID(), sigla: cleanSig, descrizione: '', attivo: true });
+          if (Array.isArray(draftState.catalogs?.sigleDdr)) {
+            for (const sigVal of [newRow.ddrIngressoSigla, newRow.ddrUscitaSigla]) {
+              const cleanSig = String(sigVal || '').trim().toUpperCase();
+              if (cleanSig && !draftState.catalogs.sigleDdr.some((x) => x.sigla.toLowerCase() === cleanSig.toLowerCase())) {
+                draftState.catalogs.sigleDdr.push({ id: crypto.randomUUID(), sigla: cleanSig, descrizione: '', attivo: true });
+              }
             }
           }
           syncCatalogsAndFlatArrays(draftState);
@@ -4727,7 +4730,6 @@ export function createAppServer({
             draftState[listKey].splice(idx, 1);
 
             registerOperatoreInList(draftState, operatore);
-            syncCatalogsAndFlatArrays(draftState);
             queueAudit({
               utente: operatore,
               azione: prima.stampata ? 'ELIMINAZIONE_FORZATA_STAMPATA' : 'ELIMINAZIONE_RIGA',
@@ -5172,7 +5174,9 @@ export function createAppServer({
           cdmRow.modificatoDa = operatore;
 
           registerOperatoreInList(draftState, operatore);
-          syncCatalogsAndFlatArrays(draftState);
+          if (!draftState.catalogs || !Array.isArray(draftState.catalogs.destinatari)) {
+            syncCatalogsAndFlatArrays(draftState);
+          }
           if (
             newSale.destinatario &&
             !draftState.catalogs.destinatari.some(
@@ -5665,7 +5669,6 @@ export function createAppServer({
             });
           }
 
-          syncCatalogsAndFlatArrays(draftState);
           queueAudit({
             utente: operatore,
             azione: 'CONFERMA_STAMPA',

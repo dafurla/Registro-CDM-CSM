@@ -3,6 +3,7 @@ import path from 'path';
 import { computeQuadratura } from './quadratura.mjs';
 import { computeNetGrams } from './numbers.mjs';
 import { CURRENT_SCHEMA_VERSION } from './migrate.mjs';
+import { APP_VERSION } from './version.mjs';
 import { readExternalBackupStatusSync } from './store.mjs';
 import {
   verifyAuditChain,
@@ -418,7 +419,7 @@ export async function getSystemStatusInfo({
   dataDir,
   activePort,
   host = '127.0.0.1',
-  appVersion = '1.0.0',
+  appVersion = APP_VERSION,
   schemaVersion = CURRENT_SCHEMA_VERSION,
   lastIntegrityReport = null,
 }) {

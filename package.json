@@ -1,6 +1,6 @@
 {
   "name": "registro-cdm-csm-clam",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Software gestione e compilazione PDF Registri Carico/Scarico CDM e CSM - C.L.A.M. Soc. Coop.",
   "type": "module",
