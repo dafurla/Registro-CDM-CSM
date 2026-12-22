@@ -18,6 +18,7 @@ data/*
 data/.instance.lock
 data/.external_backup_status.json
 data/.wizard_state.json
+data/api_tokens.json
 repomix-output.*
 dist/
 coverage/

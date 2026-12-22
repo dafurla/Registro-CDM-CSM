@@ -217,6 +217,7 @@ function syncHeaderBrandAndUser() {
   const opInput = document.getElementById('operatoreInput');
   const opLabel = document.getElementById('operatoreLabel');
   const logoutBtn = document.getElementById('btnLogout');
+  const changePwdBtn = document.getElementById('btnOpenChangePassword');
   if (appState?.authEnabled && appState?.currentUser) {
     if (opLabel) opLabel.textContent = `🔐 ${appState.currentUser.ruoloLabel}:`;
     if (opInput) {
@@ -224,6 +225,10 @@ function syncHeaderBrandAndUser() {
       opInput.readOnly = true;
     }
     logoutBtn?.classList.remove('hidden');
+    changePwdBtn?.classList.remove('hidden');
+    if (appState.currentUser.mustChangePassword) {
+      openChangePasswordModal(true);
+    }
   } else {
     if (opLabel) opLabel.textContent = '👤 Operatore:';
     if (opInput) {
@@ -231,7 +236,24 @@ function syncHeaderBrandAndUser() {
       if (!opInput.value) opInput.value = localStorage.getItem('clam_operatore') || '';
     }
     logoutBtn?.classList.add('hidden');
+    changePwdBtn?.classList.add('hidden');
   }
+}
+
+function openChangePasswordModal(mandatory = false) {
+  const modal = document.getElementById('modalChangePassword');
+  if (!modal) return;
+  document.getElementById('changePwdTitle').textContent = mandatory
+    ? '🛡️ Cambio Password Obbligatorio al Primo Accesso'
+    : '🔑 Cambio Password Personale';
+  document.getElementById('changePwdDesc').textContent = mandatory
+    ? 'La tua password è stata reimpostata da un Amministratore: imposta subito una nuova password personale (minimo 12 caratteri) per proseguire.'
+    : 'Inserisci la password attuale e scegli una nuova password personale (minimo 12 caratteri, diversa da username e nome).';
+  document.getElementById('btnCancelChangePwd')?.classList.toggle('hidden', mandatory);
+  document.getElementById('curPwdInput').value = '';
+  document.getElementById('newPwdInput').value = '';
+  document.getElementById('changePwdErrorMsg')?.classList.add('hidden');
+  modal.classList.remove('hidden');
 }
 
 async function checkAuthAndPromptIfNeeded() {
@@ -246,7 +268,7 @@ async function checkAuthAndPromptIfNeeded() {
     ? '🛡️ Configura Primo Utente Amministratore'
     : '🔐 Accesso Registri C.L.A.M. Soc. Coop.';
   document.getElementById('authModalDesc').textContent = authBootstrapMode
-    ? 'La modalità multi-postazione / autenticazione è attiva. Crea il primo account Amministratore (password minimo 8 caratteri).'
+    ? 'La modalità multi-postazione / autenticazione è attiva. Crea il primo account Amministratore (password minimo 12 caratteri).'
     : 'Inserisci username e password assegnati per accedere ai registri.';
   document.getElementById('authFullNameGroup')?.classList.toggle('hidden', !authBootstrapMode);
   document.getElementById('btnSubmitAuth').textContent = authBootstrapMode
@@ -3970,6 +3992,45 @@ function bindGlobalEvents() {
     await fetch('/api/auth/logout', { method: 'POST' });
     appState = null;
     await checkAuthAndPromptIfNeeded();
+  });
+
+  document.getElementById('btnOpenChangePassword')?.addEventListener('click', () => {
+    openChangePasswordModal(Boolean(appState?.currentUser?.mustChangePassword));
+  });
+  document.getElementById('btnCancelChangePwd')?.addEventListener('click', () => {
+    if (appState?.currentUser?.mustChangePassword) return;
+    document.getElementById('modalChangePassword')?.classList.add('hidden');
+  });
+  document.getElementById('btnLogoutAllSessions')?.addEventListener('click', async () => {
+    await fetch('/api/auth/logout-all', { method: 'POST' });
+    document.getElementById('modalChangePassword')?.classList.add('hidden');
+    appState = null;
+    await checkAuthAndPromptIfNeeded();
+  });
+  document.getElementById('formChangePassword')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('changePwdErrorMsg');
+    errEl?.classList.add('hidden');
+    const currentPassword = document.getElementById('curPwdInput')?.value || '';
+    const newPassword = document.getElementById('newPwdInput')?.value || '';
+    const res = await fetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      if (errEl) {
+        errEl.textContent = out.error || 'Impossibile aggiornare la password.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    document.getElementById('curPwdInput').value = '';
+    document.getElementById('newPwdInput').value = '';
+    document.getElementById('modalChangePassword')?.classList.add('hidden');
+    await reloadFullState();
+    showToast('✓ Password aggiornata e sessione rigenerata!');
   });
 
   // Wizard Sicurezza Primo Avvio (M6)

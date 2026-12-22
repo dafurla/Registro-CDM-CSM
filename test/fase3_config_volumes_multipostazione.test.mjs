@@ -306,8 +306,9 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
         }),
       });
       assert.equal(bootRes.status, 201);
-      assert.match(bootRes.headers.get('set-cookie') || '', /clam_sid=.*HttpOnly/i);
-      const adminToken = (await bootRes.json()).token;
+      const bootSetCookie = bootRes.headers.get('set-cookie') || '';
+      assert.match(bootSetCookie, /clam_sid=.*HttpOnly/i);
+      const adminCookie = bootSetCookie.split(';')[0];
 
       // Verifica che in data/users.json NON esista la password in chiaro
       const rawUsersFile = fs.readFileSync(path.join(tmpDir, 'users.json'), 'utf8');
@@ -324,7 +325,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+            Cookie: adminCookie,
           },
           body: JSON.stringify(u),
         });
@@ -338,23 +339,23 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
           body: JSON.stringify({ username, password }),
         });
         assert.equal(r.status, 200);
-        return (await r.json()).token;
+        return (r.headers.get('set-cookie') || '').split(';')[0];
       };
 
-      const tokCdm = await loginAs('op_cdm', 'PasswordCdm1!');
-      const tokCsm = await loginAs('op_csm', 'PasswordCsm1!');
-      const tokRead = await loginAs('lettore', 'PasswordRead1!');
+      const cookieCdm = await loginAs('op_cdm', 'PasswordCdm1!');
+      const cookieCsm = await loginAs('op_csm', 'PasswordCsm1!');
+      const cookieRead = await loginAs('lettore', 'PasswordRead1!');
 
       // Ruolo sola_lettura: legge /api/state (200), ma bloccato in scrittura (403)
       assert.equal(
-        (await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { Authorization: `Bearer ${tokRead}` } })).status,
+        (await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { Cookie: cookieRead } })).status,
         200
       );
       assert.equal(
         (
           await fetch(`http://127.0.0.1:${port}/api/rows/cdm`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokRead}` },
+            headers: { 'Content-Type': 'application/json', Cookie: cookieRead },
             body: JSON.stringify({ data: '2026-11-20', specie: 'Cozze', quantitaIngresso: '100', caliMorie: '0' }),
           })
         ).status,
@@ -366,7 +367,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${tokCdm}`,
+          Cookie: cookieCdm,
           'X-Operatore': 'FalsoNome',
         },
         body: JSON.stringify({
@@ -382,7 +383,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
 
       const cdmOnCsm = await fetch(`http://127.0.0.1:${port}/api/rows/csm`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokCdm}` },
+        headers: { 'Content-Type': 'application/json', Cookie: cookieCdm },
         body: JSON.stringify({ data: '2026-11-20', specie: 'Cozze', quantitaIngresso: '100', caliMorie: '0' }),
       });
       assert.equal(cdmOnCsm.status, 403);
@@ -390,7 +391,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
       // Ruolo operatore_csm: scrive su CSM (201), ma bloccato su CDM (403) e su PUT /api/config (403)
       const csmWrite = await fetch(`http://127.0.0.1:${port}/api/rows/csm`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokCsm}` },
+        headers: { 'Content-Type': 'application/json', Cookie: cookieCsm },
         body: JSON.stringify({
           data: '2026-11-20',
           partitaCdm: '-',
@@ -406,7 +407,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
 
       const csmOnConfig = await fetch(`http://127.0.0.1:${port}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokCsm}` },
+        headers: { 'Content-Type': 'application/json', Cookie: cookieCsm },
         body: JSON.stringify({}),
       });
       assert.equal(csmOnConfig.status, 403);

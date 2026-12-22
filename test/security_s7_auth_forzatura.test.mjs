@@ -128,12 +128,12 @@ test('S7 RBAC sola_lettura (403 su forzatura/verify, backups/preview, ack-alert)
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: 'admin', nomeCompleto: 'Admin', password: 'PasswordAdmin1!' }),
       });
-      const adminTok = (await boot.json()).token;
+      const adminCookie = (boot.headers.get('set-cookie') || '').split(';')[0];
 
       // Password oltre 256 caratteri rifiutata
       const hugePwdUser = await fetch(`${base}/api/users`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
         body: JSON.stringify({
           username: 'troppolunga',
           nomeCompleto: 'Test',
@@ -149,7 +149,7 @@ test('S7 RBAC sola_lettura (403 su forzatura/verify, backups/preview, ack-alert)
       ]) {
         const cr = await fetch(`${base}/api/users`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
           body: JSON.stringify(u),
         });
         assert.equal(cr.status, 201);
@@ -161,16 +161,16 @@ test('S7 RBAC sola_lettura (403 su forzatura/verify, backups/preview, ack-alert)
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ username, password }),
         });
-        return (await r.json()).token;
+        return (r.headers.get('set-cookie') || '').split(';')[0];
       };
 
-      const readTok = await login('lettore', 'PasswordRead1!');
-      const cdmTok = await login('op_cdm', 'PasswordCdm1!');
+      const readCookie = await login('lettore', 'PasswordRead1!');
+      await login('op_cdm', 'PasswordCdm1!');
 
       // 1) sola_lettura non può testare /api/forzatura/verify nemmeno omettendo registro -> 403
       const readForz = await fetch(`${base}/api/forzatura/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${readTok}` },
+        headers: { 'Content-Type': 'application/json', Cookie: readCookie },
         body: JSON.stringify({ password: 'PasswordRead1!' }),
       });
       assert.equal(readForz.status, 403);
@@ -178,14 +178,14 @@ test('S7 RBAC sola_lettura (403 su forzatura/verify, backups/preview, ack-alert)
       // 2) sola_lettura non può invocare /api/backups/preview né /api/ack-alert -> 403
       const readPrev = await fetch(`${base}/api/backups/preview`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${readTok}` },
+        headers: { 'Content-Type': 'application/json', Cookie: readCookie },
         body: JSON.stringify({ rawJson: '{"cdmRows":[],"csmRows":[]}' }),
       });
       assert.equal(readPrev.status, 403);
 
       const readAck = await fetch(`${base}/api/ack-alert`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${readTok}` },
+        headers: { Cookie: readCookie },
       });
       assert.equal(readAck.status, 403);
 
@@ -193,14 +193,14 @@ test('S7 RBAC sola_lettura (403 su forzatura/verify, backups/preview, ack-alert)
       for (let i = 0; i < 5; i++) {
         const bad = await fetch(`${base}/api/forzatura/verify`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+          headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
           body: JSON.stringify({ registro: 'cdm', password: `SBAGLIATA_${i}` }),
         });
         assert.equal(bad.status, 403);
       }
       const locked = await fetch(`${base}/api/forzatura/verify`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminTok}` },
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
         body: JSON.stringify({ registro: 'cdm', password: 'PasswordAdmin1!' }),
       });
       assert.equal(locked.status, 429);

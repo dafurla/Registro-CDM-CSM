@@ -75,6 +75,7 @@ export function createDefaultConfig() {
       richiediAutenticazione: false,
       consentiHttpInChiaro: false,
       sessioneDurataOre: 12,
+      sessioneInattivitaMinuti: 30,
       https: {
         abilitato: false,
         certPath: '',
@@ -220,6 +221,11 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
   const lanBindHost = String(srcRete.lanBindHost || '0.0.0.0').trim() || '0.0.0.0';
   const portaPreferita = Number(srcRete.portaPreferita) || 3456;
   const sessioneDurataOre = Math.max(1, Math.min(168, Number(srcRete.sessioneDurataOre) || 12));
+  const rawIdleMin = Number(srcRete.sessioneInattivitaMinuti);
+  const sessioneInattivitaMinuti =
+    Number.isFinite(rawIdleMin) && rawIdleMin >= 1
+      ? Math.max(1, Math.min(1440, Math.round(rawIdleMin)))
+      : 30;
   const httpsAbilitato = Boolean(srcHttps.abilitato);
   const certPath = String(srcHttps.certPath ?? '').trim();
   const keyPath = String(srcHttps.keyPath ?? '').trim();
@@ -247,6 +253,7 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     richiediAutenticazione: abilitaLan ? true : Boolean(srcRete.richiediAutenticazione),
     consentiHttpInChiaro,
     sessioneDurataOre,
+    sessioneInattivitaMinuti,
     https: {
       abilitato: httpsAbilitato,
       certPath,

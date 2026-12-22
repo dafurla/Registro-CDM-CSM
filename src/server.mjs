@@ -92,22 +92,27 @@ import {
 import {
   VALID_ROLES,
   ROLE_LABELS_IT,
-  MAX_PASSWORD_LENGTH,
   HTTP_SESSION_COOKIE_NAME,
   HTTPS_SESSION_COOKIE_NAME,
   loadUsersSync,
   saveUsers,
   sanitizeUser,
-  verifyUserPasswordConstantTime,
-  hashPassword,
-  validateNewUserPayload,
+  verifyUserPasswordConstantTimeAsync,
+  hashPasswordAsync,
+  validatePasswordPolicy,
+  validateNewUserPayloadAsync,
+  needsPasswordRehash,
+  loadApiTokensSync,
+  saveApiTokens,
+  createExplicitApiToken,
+  sanitizeApiTokenMeta,
   canRolePerform,
   createAuthSessionManager,
 } from './auth.mjs';
 import {
   loadForzaturaConfigSync,
   saveForzaturaUnlockPassword,
-  verifyUnlockRecordConstantTime,
+  verifyUnlockRecordConstantTimeAsync,
   validateUnlockPasswordChoice,
   validateForzaturaMotivo,
   createForzaturaRateLimiter,
@@ -1015,6 +1020,7 @@ const CONFIG_PUT_SUBKEY_RULES = {
     'richiediAutenticazione',
     'consentiHttpInChiaro',
     'sessioneDurataOre',
+    'sessioneInattivitaMinuti',
     'https',
   ]),
   forzatura: new Set(['ruoliAutorizzati', 'doppioConsenso']),
@@ -1348,12 +1354,19 @@ export function createAppServer({
   auditRetryMs = 2000,
   forzaturaClockFn = () => Date.now(),
   forzaturaBackoffMs = undefined,
+  authClockFn = () => Date.now(),
+  loginAuditThrottleMs = 30_000,
 } = {}) {
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
+  let apiTokens = loadApiTokensSync(dataDir);
   let forzaturaUnlockRecord = loadForzaturaConfigSync(dataDir);
   let wizardState = loadWizardStateSync(dataDir);
-  const authSessions = createAuthSessionManager({ isHttps });
+  const authSessions = createAuthSessionManager({
+    isHttps,
+    clockFn: authClockFn,
+    defaultIdleMinutes: appConfig.rete?.sessioneInattivitaMinuti || 30,
+  });
   const forzaturaLimiter = createForzaturaRateLimiter({
     clockFn: forzaturaClockFn,
     ...(Array.isArray(forzaturaBackoffMs) ? { backoffScheduleMs: forzaturaBackoffMs } : {}),
@@ -1688,7 +1701,7 @@ export function createAppServer({
   };
 
   const getAuthenticatedUser = (req) =>
-    isAuthEnabled() ? authSessions.getSessionUser(req, users) : null;
+    isAuthEnabled() ? authSessions.getSessionUser(req, users, apiTokens) : null;
 
   const isFirstRunWizardNeeded = () =>
     Boolean(!isAuthEnabled() && users.length === 0 && !forzaturaUnlockRecord && !wizardState?.completedAt);
@@ -1728,7 +1741,7 @@ export function createAppServer({
     return { ok: true, operatore: rawOp, verified: false };
   };
 
-  const requireAccess = (req, res, action = 'read') => {
+  const requireAccess = (req, res, action = 'read', { allowPendingPasswordChange = false } = {}) => {
     if (!isAuthEnabled()) {
       return { ok: true, user: null };
     }
@@ -1740,7 +1753,7 @@ export function createAppServer({
       });
       return { ok: false, user: null };
     }
-    const user = authSessions.getSessionUser(req, users);
+    const user = authSessions.getSessionUser(req, users, apiTokens);
     if (!user) {
       sendJson(res, 401, {
         ok: false,
@@ -1748,6 +1761,15 @@ export function createAppServer({
         error: 'Accesso richiesto: effettua il login con le tue credenziali.',
       });
       return { ok: false, user: null };
+    }
+    if (user.mustChangePassword && !allowPendingPasswordChange) {
+      sendJson(res, 403, {
+        ok: false,
+        code: 'CAMBIO_PASSWORD_OBBLIGATORIO',
+        error:
+          'Cambio password obbligatorio: la password è stata reimpostata da un Amministratore. Imposta una nuova password personale prima di proseguire.',
+      });
+      return { ok: false, user };
     }
     if (!canRolePerform(user.ruolo, action)) {
       sendJson(res, 403, {
@@ -1906,7 +1928,7 @@ export function createAppServer({
         });
         return { ok: false, responded: true };
       }
-      if (!verifyUserPasswordConstantTime(candidate, authUser)) {
+      if (!(await verifyUserPasswordConstantTimeAsync(candidate, authUser))) {
         const nextRl = forzaturaLimiter.recordFailure(rlKeys);
         await recordAuditEvents({
           utente: operatore,
@@ -1933,7 +1955,7 @@ export function createAppServer({
       forzaturaLimiter.recordSuccess(rlKeys);
     } else {
       if (!forzaturaUnlockRecord) {
-        verifyUnlockRecordConstantTime(candidate || 'forzatura-disabilitata', null);
+        await verifyUnlockRecordConstantTimeAsync(candidate || 'forzatura-disabilitata', null);
         await recordAuditEvents({
           utente: operatore,
           azione: 'FORZATURA_NON_CONFIGURATA',
@@ -1968,7 +1990,7 @@ export function createAppServer({
         });
         return { ok: false, responded: true };
       }
-      if (!verifyUnlockRecordConstantTime(candidate, forzaturaUnlockRecord)) {
+      if (!(await verifyUnlockRecordConstantTimeAsync(candidate, forzaturaUnlockRecord))) {
         const nextRl = forzaturaLimiter.recordFailure(rlKeys);
         await recordAuditEvents({
           utente: operatore,
@@ -2154,7 +2176,7 @@ export function createAppServer({
               if (draftUsers.length > 0) {
                 return abort(sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' }));
               }
-              const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, draftUsers);
+              const val = await validateNewUserPayloadAsync({ ...payload, ruolo: 'admin' }, draftUsers);
               if (!val.ok) return abort(sendJson(res, 422, { ok: false, error: val.error }));
 
               draftUsers.push(val.user);
@@ -2187,7 +2209,8 @@ export function createAppServer({
                 respond: () => {
                   const sess = authSessions.createSession(
                     val.user.id,
-                    draftConfig.rete?.sessioneDurataOre || 12
+                    draftConfig.rete?.sessioneDurataOre || 12,
+                    draftConfig.rete?.sessioneInattivitaMinuti || 30
                   );
                   res.writeHead(201, {
                     'Content-Type': 'application/json; charset=utf-8',
@@ -2288,25 +2311,31 @@ export function createAppServer({
             if (draftUsers.length > 0) {
               return abort(sendJson(res, 409, { error: 'Il primo amministratore è già stato configurato.' }));
             }
-            const val = validateNewUserPayload({ ...payload, ruolo: 'admin' }, draftUsers);
+            const val = await validateNewUserPayloadAsync({ ...payload, ruolo: 'admin' }, draftUsers);
             if (!val.ok) return abort(sendJson(res, 422, { error: val.error }));
 
             draftUsers.push(val.user);
             queueAudit({
               utente: val.user.nomeCompleto,
               azione: 'CREAZIONE_UTENTE_ADMIN',
+              operatoreVerificato: true,
               dettagli: { username: val.user.username, ruolo: 'admin' },
             });
             return {
               respond: () => {
-                const sess = authSessions.createSession(val.user.id, appConfig.rete?.sessioneDurataOre || 12);
+                authSessions.destroySession(req);
+                const sess = authSessions.createSession(
+                  val.user.id,
+                  appConfig.rete?.sessioneDurataOre || 12,
+                  appConfig.rete?.sessioneInattivitaMinuti || 30
+                );
                 res.writeHead(201, {
                   'Content-Type': 'application/json; charset=utf-8',
                   'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
                   'Cache-Control': 'no-store',
                 });
                 return res.end(
-                  JSON.stringify({ ok: true, user: sanitizeUser(val.user), token: sess.token })
+                  JSON.stringify({ ok: true, user: sanitizeUser(val.user) })
                 );
               },
             };
@@ -2316,41 +2345,79 @@ export function createAppServer({
 
       if (pathname === '/api/auth/login' && req.method === 'POST') {
         const clientIp = req.socket?.remoteAddress || 'unknown';
-        const rl = authSessions.checkRateLimit(clientIp);
+        const payload = await readJsonObject(req);
+        const uname = String(payload.username ?? '').trim().toLowerCase();
+        const pwd = typeof payload.password === 'string' ? payload.password : '';
+
+        const rl = authSessions.checkRateLimit(clientIp, uname);
         if (rl.blocked) {
           res.setHeader('Retry-After', String(rl.retryAfterSec));
           return sendJson(res, 429, {
             error: `Troppi tentativi di accesso errati. Riprova tra ${rl.retryAfterSec} secondi.`,
           });
         }
-        const payload = await readJsonObject(req);
-        const uname = String(payload.username ?? '').trim().toLowerCase();
-        const pwd = typeof payload.password === 'string' ? payload.password : '';
-        const found = users.find((u) => u.username === uname && u.attivo !== false);
 
-        if (!verifyUserPasswordConstantTime(pwd, found)) {
-          authSessions.recordFailedLogin(clientIp);
-          await recordAuditEvents({
-            utente: uname.slice(0, 60) || 'sconosciuto',
-            azione: 'LOGIN_FALLITO',
-            dettagli: { ip: clientIp },
-          });
+        // Ricerca inclusiva anche di eventuali utenti disattivati per messaggio e tempo identici (M7)
+        const rawUser = users.find((u) => u.username === uname);
+        const pwdValid = await verifyUserPasswordConstantTimeAsync(pwd, rawUser);
+
+        if (!pwdValid || !rawUser || rawUser.attivo === false) {
+          authSessions.recordFailedLogin(clientIp, uname);
+          const auditSlot = authSessions.consumeFailedLoginAuditSlot(
+            clientIp,
+            uname,
+            loginAuditThrottleMs
+          );
+          if (auditSlot.shouldWrite) {
+            await recordAuditEvents({
+              utente: uname.slice(0, 60) || 'sconosciuto',
+              azione: 'LOGIN_FALLITO',
+              operatoreVerificato: false,
+              dettagli: {
+                ip: clientIp,
+                tentativiAggregati: auditSlot.aggregatedAttempts,
+              },
+            });
+          }
           return sendJson(res, 401, { error: 'Username o password non corretti.' });
         }
 
-        authSessions.clearFailedLogins(clientIp);
-        const sess = authSessions.createSession(found.id, appConfig.rete?.sessioneDurataOre || 12);
+        authSessions.clearFailedLogins(clientIp, uname);
+
+        // Rehash trasparente al login se l'hash salvato è v1 o ha parametri scrypt inferiori a N=32768 (M7)
+        if (needsPasswordRehash(rawUser)) {
+          await commitMutation({ touchState: false, touchUsers: true }, async ({ draftUsers }) => {
+            const target = draftUsers.find((u) => u.id === rawUser.id);
+            if (target) {
+              const upgraded = await hashPasswordAsync(pwd);
+              target.passwordSalt = upgraded.salt;
+              target.passwordHash = upgraded.hash;
+              target.hashVersion = upgraded.hashVersion;
+              target.scryptParams = upgraded.scryptParams;
+            }
+          });
+        }
+
+        const freshUser = users.find((u) => u.id === rawUser.id) || rawUser;
+        // Rigenera sempre un nuovo token di sessione distruggendo l'eventuale sessione precedente (M7)
+        authSessions.destroySession(req);
+        const sess = authSessions.createSession(
+          freshUser.id,
+          appConfig.rete?.sessioneDurataOre || 12,
+          appConfig.rete?.sessioneInattivitaMinuti || 30
+        );
         await recordAuditEvents({
-          utente: found.nomeCompleto || found.username,
+          utente: freshUser.nomeCompleto || freshUser.username,
           azione: 'LOGIN_UTENTE',
-          dettagli: { username: found.username, ruolo: found.ruolo, ip: clientIp },
+          operatoreVerificato: true,
+          dettagli: { username: freshUser.username, ruolo: freshUser.ruolo, ip: clientIp },
         });
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
           'Cache-Control': 'no-store',
         });
-        return res.end(JSON.stringify({ ok: true, user: sanitizeUser(found), token: sess.token }));
+        return res.end(JSON.stringify({ ok: true, user: sanitizeUser(freshUser) }));
       }
 
       if (pathname === '/api/auth/logout' && req.method === 'POST') {
@@ -2360,6 +2427,7 @@ export function createAppServer({
           await recordAuditEvents({
             utente: authUser.nomeCompleto || authUser.username,
             azione: 'LOGOUT_UTENTE',
+            operatoreVerificato: true,
             dettagli: { username: authUser.username },
           });
         }
@@ -2369,6 +2437,201 @@ export function createAppServer({
           'Cache-Control': 'no-store',
         });
         return res.end(JSON.stringify({ ok: true }));
+      }
+
+      // M7: Logout globale per utente (invalida tutte le sessioni attive su tutti i browser/dispositivi)
+      if (pathname === '/api/auth/logout-all' && req.method === 'POST') {
+        const acc = requireAccess(req, res, 'read', { allowPendingPasswordChange: true });
+        if (!acc.ok) return;
+        const payload = await readJsonObject(req, { optional: true });
+        const authUser = acc.user;
+        if (!authUser) {
+          return sendJson(res, 200, { ok: true, revokedCount: 0 });
+        }
+        const requestedUserId =
+          payload?.userId && authUser.ruolo === 'admin' ? String(payload.userId) : authUser.id;
+        const revokedCount = authSessions.revokeUserSessions(requestedUserId);
+        await recordAuditEvents({
+          utente: authUser.nomeCompleto || authUser.username,
+          azione: 'LOGOUT_GLOBALE_UTENTE',
+          operatoreVerificato: true,
+          dettagli: {
+            targetUserId: requestedUserId,
+            revokedSessions: revokedCount,
+          },
+        });
+        const headers = {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        };
+        if (requestedUserId === authUser.id) {
+          headers['Set-Cookie'] = buildSessionCookie('', 0);
+        }
+        res.writeHead(200, headers);
+        return res.end(JSON.stringify({ ok: true, revokedCount }));
+      }
+
+      // M7: Cambio password personale (richiede obbligatoriamente la password attuale)
+      if (pathname === '/api/auth/change-password' && req.method === 'POST') {
+        if (!isAuthEnabled()) {
+          return sendJson(res, 409, {
+            ok: false,
+            error: 'L’autenticazione utenti non è attiva.',
+          });
+        }
+        const acc = requireAccess(req, res, 'read', { allowPendingPasswordChange: true });
+        if (!acc.ok || !acc.user) return;
+        const payload = await readJsonObject(req);
+        const currentPassword = typeof payload.currentPassword === 'string' ? payload.currentPassword : '';
+        const newPassword = typeof payload.newPassword === 'string' ? payload.newPassword : '';
+        const targetUser = users.find((u) => u.id === acc.user.id);
+        if (!targetUser) {
+          return sendJson(res, 404, { ok: false, error: 'Utente non trovato.' });
+        }
+        if (!(await verifyUserPasswordConstantTimeAsync(currentPassword, targetUser))) {
+          await recordAuditEvents({
+            utente: targetUser.nomeCompleto || targetUser.username,
+            azione: 'CAMBIO_PASSWORD_FALLITO',
+            operatoreVerificato: true,
+            motivo: 'Password attuale non corretta',
+            dettagli: { username: targetUser.username },
+          });
+          return sendJson(res, 403, {
+            ok: false,
+            code: 'PASSWORD_ATTUALE_ERRATA',
+            error: 'La password attuale inserita non è corretta.',
+          });
+        }
+        if (newPassword === currentPassword) {
+          return sendJson(res, 422, {
+            ok: false,
+            error: 'La nuova password deve essere diversa dalla password attuale.',
+          });
+        }
+        const pol = validatePasswordPolicy(newPassword, {
+          username: targetUser.username,
+          nomeCompleto: targetUser.nomeCompleto,
+        });
+        if (!pol.ok) {
+          return sendJson(res, 422, { ok: false, error: pol.error });
+        }
+
+        return await commitMutation(
+          { touchState: false, touchUsers: true },
+          async ({ draftUsers, queueAudit, abort }) => {
+            const u = draftUsers.find((x) => x.id === targetUser.id);
+            if (!u) return abort(sendJson(res, 404, { ok: false, error: 'Utente non trovato.' }));
+            const hashed = await hashPasswordAsync(newPassword);
+            u.passwordSalt = hashed.salt;
+            u.passwordHash = hashed.hash;
+            u.hashVersion = hashed.hashVersion;
+            u.scryptParams = hashed.scryptParams;
+            u.mustChangePassword = false;
+
+            queueAudit({
+              utente: u.nomeCompleto || u.username,
+              azione: 'CAMBIO_PASSWORD_UTENTE',
+              operatoreVerificato: true,
+              dettagli: { username: u.username },
+            });
+
+            return {
+              afterCommit: () => {
+                authSessions.revokeUserSessions(u.id);
+              },
+              respond: () => {
+                const sess = authSessions.createSession(
+                  u.id,
+                  appConfig.rete?.sessioneDurataOre || 12,
+                  appConfig.rete?.sessioneInattivitaMinuti || 30
+                );
+                res.writeHead(200, {
+                  'Content-Type': 'application/json; charset=utf-8',
+                  'Set-Cookie': buildSessionCookie(sess.token, sess.maxAgeSeconds),
+                  'Cache-Control': 'no-store',
+                });
+                return res.end(JSON.stringify({ ok: true, user: sanitizeUser(u) }));
+              },
+            };
+          }
+        );
+      }
+
+      // M7: Gestione esplicita di token API revocabili (separati dalla sessione browser)
+      if (pathname === '/api/auth/api-tokens') {
+        if (!requireAccess(req, res, 'admin').ok) return;
+        if (req.method === 'GET') {
+          return sendJson(res, 200, {
+            ok: true,
+            tokens: apiTokens.map(sanitizeApiTokenMeta),
+          });
+        }
+        if (req.method === 'POST') {
+          const payload = await readJsonObject(req);
+          const reauth = await authorizeForzaturaOperation({
+            req,
+            res,
+            payload,
+            requireMotivo: false,
+            scopeKey: 'api-tokens:create',
+          });
+          if (!reauth.ok) return;
+          reauth.consumeDualApproval();
+
+          const owner = getAuthenticatedUser(req);
+          if (!owner) {
+            return sendJson(res, 401, { ok: false, error: 'Autenticazione richiesta.' });
+          }
+          const { rawToken, record } = createExplicitApiToken({
+            user: owner,
+            label: payload.label || 'Integrazione API',
+            expiresInDays: payload.expiresInDays || 90,
+            nowMs: authClockFn(),
+          });
+          await withStoreLock(dataDir, async () => {
+            const nextList = [...apiTokens, record];
+            await saveApiTokens(nextList, dataDir);
+            apiTokens = nextList;
+          });
+          await recordAuditEvents({
+            utente: owner.nomeCompleto || owner.username,
+            azione: 'CREAZIONE_API_TOKEN',
+            operatoreVerificato: true,
+            dettagli: sanitizeApiTokenMeta(record),
+          });
+          return sendJson(res, 201, {
+            ok: true,
+            apiToken: rawToken,
+            tokenMeta: sanitizeApiTokenMeta(record),
+          });
+        }
+      }
+
+      const apiTokenDelMatch = /^\/api\/auth\/api-tokens\/([^/]+)$/.exec(pathname);
+      if (apiTokenDelMatch && req.method === 'DELETE') {
+        const acc = requireAccess(req, res, 'admin');
+        if (!acc.ok) return;
+        const tokId = apiTokenDelMatch[1];
+        let revokedMeta = null;
+        await withStoreLock(dataDir, async () => {
+          const idx = apiTokens.findIndex((t) => t.id === tokId && !t.revokedAt);
+          if (idx === -1) return;
+          const nextList = structuredClone(apiTokens);
+          nextList[idx].revokedAt = new Date(authClockFn()).toISOString();
+          await saveApiTokens(nextList, dataDir);
+          apiTokens = nextList;
+          revokedMeta = sanitizeApiTokenMeta(nextList[idx]);
+        });
+        if (!revokedMeta) {
+          return sendJson(res, 404, { ok: false, error: 'Token API non trovato o già revocato.' });
+        }
+        await recordAuditEvents({
+          utente: acc.user?.nomeCompleto || acc.user?.username || 'Amministratore',
+          azione: 'REVOCA_API_TOKEN',
+          operatoreVerificato: Boolean(acc.user),
+          dettagli: revokedMeta,
+        });
+        return sendJson(res, 200, { ok: true, tokenMeta: revokedMeta });
       }
 
       // Moduli ES puri condivisi tra server e browser
@@ -2387,9 +2650,10 @@ export function createAppServer({
         return res.end(code, 'utf8');
       }
 
-      // Controllo accesso centralizzato per tutte le API quando l'autenticazione multi-postazione è attiva (3.5)
+      // Controllo accesso centralizzato per tutte le API quando l'autenticazione multi-postazione è attiva (3.5 + M7)
       if (pathname.startsWith('/api/')) {
-        if (!requireAccess(req, res, 'read').ok) return;
+        const allowPendingChange = req.method === 'GET' && pathname === '/api/state';
+        if (!requireAccess(req, res, 'read', { allowPendingPasswordChange: allowPendingChange }).ok) return;
       }
 
       // --- API CREDENZIALE DI FORZATURA, SETUP/CAMBIO PASSWORD DI SBLOCCO E DOPPIO CONSENSO (A5) ---
@@ -2481,7 +2745,7 @@ export function createAppServer({
               : `Troppi tentativi errati. Riprova tra ${rl.retryAfterSec} secondi.`,
           });
         }
-        if (!verifyUnlockRecordConstantTime(payload.currentPassword, forzaturaUnlockRecord)) {
+        if (!(await verifyUnlockRecordConstantTimeAsync(payload.currentPassword, forzaturaUnlockRecord))) {
           forzaturaLimiter.recordFailure(rlKeys);
           await recordAuditEvents({
             utente: operatore,
@@ -2535,7 +2799,7 @@ export function createAppServer({
             error: `Troppi tentativi errati. Riprova tra ${rl.retryAfterSec} secondi.`,
           });
         }
-        if (!verifyUserPasswordConstantTime(payload.password, approver)) {
+        if (!(await verifyUserPasswordConstantTimeAsync(payload.password, approver))) {
           forzaturaLimiter.recordFailure(rlKeys);
           await recordAuditEvents({
             utente: approver.nomeCompleto || approver.username,
@@ -2759,7 +3023,7 @@ export function createAppServer({
           return await commitMutation(
             { touchState: false, touchUsers: true },
             async ({ draftUsers, queueAudit, abort }) => {
-              const val = validateNewUserPayload(payload, draftUsers);
+              const val = await validateNewUserPayloadAsync(payload, draftUsers);
               if (!val.ok) return abort(sendJson(res, 422, { ok: false, error: val.error }));
               draftUsers.push(val.user);
               queueAudit({
@@ -2853,19 +3117,19 @@ export function createAppServer({
               if (!u.attivo) shouldRevokeSessions = true;
             }
             if (patch.newPassword !== undefined && String(patch.newPassword).length > 0) {
-              if (typeof patch.newPassword !== 'string' || patch.newPassword.length < 8) {
-                return abort(sendJson(res, 422, { error: 'La nuova password deve avere almeno 8 caratteri.' }));
+              const pwdPol = validatePasswordPolicy(patch.newPassword, {
+                username: u.username,
+                nomeCompleto: u.nomeCompleto,
+              });
+              if (!pwdPol.ok) {
+                return abort(sendJson(res, 422, { error: pwdPol.error }));
               }
-              if (patch.newPassword.length > MAX_PASSWORD_LENGTH) {
-                return abort(
-                  sendJson(res, 422, {
-                    error: `La nuova password non può superare ${MAX_PASSWORD_LENGTH} caratteri.`,
-                  })
-                );
-              }
-              const { salt, hash } = hashPassword(patch.newPassword);
+              const { salt, hash, hashVersion, scryptParams } = await hashPasswordAsync(patch.newPassword);
               u.passwordSalt = salt;
               u.passwordHash = hash;
+              u.hashVersion = hashVersion;
+              u.scryptParams = scryptParams;
+              u.mustChangePassword = true;
               shouldRevokeSessions = true;
             }
 
@@ -5733,6 +5997,8 @@ export async function startServer({
   auditRetryMs = 2000,
   forzaturaClockFn = undefined,
   forzaturaBackoffMs = undefined,
+  authClockFn = undefined,
+  loginAuditThrottleMs = undefined,
 } = {}) {
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -5852,6 +6118,8 @@ export async function startServer({
       auditRetryMs,
       ...(forzaturaClockFn ? { forzaturaClockFn } : {}),
       ...(forzaturaBackoffMs ? { forzaturaBackoffMs } : {}),
+      ...(authClockFn ? { authClockFn } : {}),
+      ...(loginAuditThrottleMs !== undefined ? { loginAuditThrottleMs } : {}),
     });
 
     if (insecureHttpLan) {

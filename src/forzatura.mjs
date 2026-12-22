@@ -6,7 +6,9 @@ import {
   MAX_PASSWORD_LENGTH,
   VALID_ROLES,
   hashPassword,
+  hashPasswordAsync,
   verifyUserPasswordConstantTime,
+  verifyUserPasswordConstantTimeAsync,
 } from './auth.mjs';
 
 export const FORZATURA_FILE_NAME = 'forzatura.json';
@@ -38,6 +40,8 @@ export function loadForzaturaConfigSync(dataDir = DEFAULT_DATA_DIR) {
         version: Number(parsed.version) || 1,
         passwordSalt: parsed.passwordSalt,
         passwordHash: parsed.passwordHash,
+        hashVersion: Number(parsed.hashVersion) || 1,
+        scryptParams: parsed.scryptParams || null,
         updatedAt: parsed.updatedAt || null,
         updatedBy: parsed.updatedBy || null,
       };
@@ -52,11 +56,13 @@ export async function saveForzaturaUnlockPassword(
   password,
   { dataDir = DEFAULT_DATA_DIR, updatedBy = 'Amministratore' } = {}
 ) {
-  const { salt, hash } = hashPassword(password);
+  const { salt, hash, hashVersion, scryptParams } = await hashPasswordAsync(password);
   const record = {
     version: 1,
     passwordSalt: salt,
     passwordHash: hash,
+    hashVersion,
+    scryptParams,
     updatedAt: new Date().toISOString(),
     updatedBy: String(updatedBy || 'Amministratore').trim(),
   };
@@ -69,11 +75,13 @@ export function saveForzaturaUnlockPasswordSync(
   password,
   { dataDir = DEFAULT_DATA_DIR, updatedBy = 'Amministratore' } = {}
 ) {
-  const { salt, hash } = hashPassword(password);
+  const { salt, hash, hashVersion, scryptParams } = hashPassword(password);
   const record = {
     version: 1,
     passwordSalt: salt,
     passwordHash: hash,
+    hashVersion,
+    scryptParams,
     updatedAt: new Date().toISOString(),
     updatedBy: String(updatedBy || 'Amministratore').trim(),
   };
@@ -84,6 +92,10 @@ export function saveForzaturaUnlockPasswordSync(
 
 export function verifyUnlockRecordConstantTime(password, record) {
   return verifyUserPasswordConstantTime(password, record);
+}
+
+export async function verifyUnlockRecordConstantTimeAsync(password, record) {
+  return verifyUserPasswordConstantTimeAsync(password, record);
 }
 
 export function validateUnlockPasswordChoice(password) {

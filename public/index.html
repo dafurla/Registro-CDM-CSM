@@ -75,6 +75,7 @@
           placeholder="Il tuo nome..."
           autocomplete="off"
         />
+        <button type="button" class="btn btn-sm btn-ghost hidden" id="btnOpenChangePassword" title="Cambia la tua password personale" style="color:#bae6fd;border-color:rgba(255,255,255,0.25);padding:2px 7px;">🔑 Password</button>
         <button type="button" class="btn btn-sm btn-ghost hidden" id="btnLogout" style="color:#bae6fd;border-color:rgba(255,255,255,0.25);padding:2px 7px;">🚪 Esci</button>
       </div>
       <span id="saveIndicator" class="save-indicator">Salvataggio attivo</span>
@@ -1048,6 +1049,34 @@
         <div id="wizardErrorMsg" class="field-msg error hidden" style="margin-top:6px;"></div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
           <button type="submit" class="btn btn-primary">Conferma Configurazione Iniziale</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal Cambio Password Personale / Obbligatorio al Primo Accesso (M7) -->
+  <div class="modal-backdrop hidden" id="modalChangePassword">
+    <div class="modal-card" style="max-width:460px;">
+      <h3 style="margin:0 0 6px;" id="changePwdTitle">🔑 Cambio Password Personale</h3>
+      <p class="muted" style="font-size:12.5px;margin:0 0 12px;" id="changePwdDesc">
+        Inserisci la password attuale e scegli una nuova password personale (minimo 12 caratteri, diversa da username e nome).
+      </p>
+      <form id="formChangePassword">
+        <div class="field-group" style="margin-bottom:8px;">
+          <label for="curPwdInput">Password Attuale *</label>
+          <input type="password" id="curPwdInput" required autocomplete="current-password" />
+        </div>
+        <div class="field-group" style="margin-bottom:8px;">
+          <label for="newPwdInput">Nuova Password (min. 12 caratteri) *</label>
+          <input type="password" id="newPwdInput" required autocomplete="new-password" />
+        </div>
+        <div id="changePwdErrorMsg" class="field-msg error hidden" style="margin-top:6px;"></div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;">
+          <button type="button" class="btn btn-sm btn-ghost" id="btnLogoutAllSessions" title="Chiude tutte le tue sessioni attive su tutti i browser">🚪 Esci da tutti i dispositivi</button>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="btn btn-sm btn-ghost" id="btnCancelChangePwd">Annulla</button>
+            <button type="submit" class="btn btn-sm btn-primary">Aggiorna Password</button>
+          </div>
         </div>
       </form>
     </div>
