@@ -1,4 +1,21 @@
-import { parseKgToGrams, formatGramsToIt, computeNetGrams } from './numbers.mjs';
+import {
+  GRAMS_PER_KG,
+  MAX_SAFE_GRAMS,
+  parseKgToGrams,
+  formatGramsToIt,
+  computeNetGrams,
+} from './numbers.mjs';
+
+export const DEFAULT_PLAUSIBILITY_MAX_KG = 50_000;
+export const DEFAULT_PLAUSIBILITY_MAX_GRAMS = DEFAULT_PLAUSIBILITY_MAX_KG * GRAMS_PER_KG;
+
+function resolvePlausibilityThresholdGrams(sogliaPlausibilitaKg) {
+  const numKg = Number(sogliaPlausibilitaKg);
+  if (Number.isFinite(numKg) && numKg > 0) {
+    return Math.min(MAX_SAFE_GRAMS, Math.round(numKg * GRAMS_PER_KG));
+  }
+  return DEFAULT_PLAUSIBILITY_MAX_GRAMS;
+}
 
 /**
  * Geometria larghezze colonne PDF (sincronizzata con REGISTER_GEOMETRY di pdfEngine.mjs)
@@ -157,10 +174,12 @@ export function validateVenditaDirettaPayload(
     consentiDateFuture = false,
     todayYmd = getLocalTodayYmd(),
     confirmedAmbiguousQuantita = undefined,
+    sogliaPlausibilitaKg = DEFAULT_PLAUSIBILITY_MAX_KG,
   } = {}
 ) {
   const errors = {};
   const ambiguous = {};
+  const plausibilityThresholdGrams = resolvePlausibilityThresholdGrams(sogliaPlausibilitaKg);
 
   const tipoDoc = normalizeTipoDocVendita(rawSale.tipoDoc);
   const numDoc = String(rawSale.numDoc ?? '').trim();
@@ -182,6 +201,8 @@ export function validateVenditaDirettaPayload(
   if (confirmedAmbiguousQuantita !== undefined && Number.isInteger(confirmedAmbiguousQuantita)) {
     if (confirmedAmbiguousQuantita <= 0) {
       errors.quantita = 'La quantità venduta deve essere maggiore di zero.';
+    } else if (confirmedAmbiguousQuantita > MAX_SAFE_GRAMS) {
+      errors.quantita = 'Quantità fuori limite massimo assoluto consentito.';
     } else {
       quantitaGrams = confirmedAmbiguousQuantita;
       quantitaFormatted = formatGramsToIt(quantitaGrams);
@@ -194,6 +215,18 @@ export function validateVenditaDirettaPayload(
     } else {
       quantitaGrams = qRes.grams;
       quantitaFormatted = qRes.formatted;
+      if (quantitaGrams > plausibilityThresholdGrams) {
+        const msg = `Quantità vendita (${quantitaFormatted} Kg) superiore alla soglia di plausibilità (${formatGramsToIt(plausibilityThresholdGrams)} Kg): conferma esplicitamente il valore se corretto.`;
+        errors.quantita = msg;
+        ambiguous.quantita = {
+          ok: false,
+          ambiguous: true,
+          plausibilityConfirmationRequired: true,
+          thresholdGrams: plausibilityThresholdGrams,
+          candidates: [{ grams: quantitaGrams, formatted: quantitaFormatted }],
+          error: msg,
+        };
+      }
     }
   }
 
@@ -623,10 +656,12 @@ export function validateAndNormalizeRow(
     allowExistingPartita = true,
     todayYmd = getLocalTodayYmd(),
     confirmedAmbiguous = {},
+    sogliaPlausibilitaKg = DEFAULT_PLAUSIBILITY_MAX_KG,
     pageScaleX = DEFAULT_A3_SCALE[type === 'csm' ? 'csm' : 'cdm'],
   } = {}
 ) {
   const regType = type === 'csm' ? 'csm' : 'cdm';
+  const plausibilityThresholdGrams = resolvePlausibilityThresholdGrams(sogliaPlausibilitaKg);
   const specs = CELL_SPECS[regType];
   const errors = {};
   const warnings = {};
@@ -728,13 +763,17 @@ export function validateAndNormalizeRow(
     errors.specie = 'Seleziona o inserisci la specie di molluschi.';
   }
 
-  // 4) Quantità in ingresso (> 0) e Cali (>= 0 e <= quantità) in grammi interi
+  // 4) Quantità in ingresso (> 0) e Cali (>= 0 e <= quantità) in grammi interi + controllo hard limit e soglia di plausibilità (B4b)
   let ingressoGrams = null;
+  let ingressoExplicitlyConfirmed = false;
   if (confirmedAmbiguous.quantitaIngresso !== undefined && Number.isInteger(confirmedAmbiguous.quantitaIngresso)) {
-    ingressoGrams = confirmedAmbiguous.quantitaIngresso;
-    if (ingressoGrams <= 0) {
+    if (confirmedAmbiguous.quantitaIngresso <= 0) {
       errors.quantitaIngresso = 'La quantità in ingresso deve essere maggiore di zero.';
+    } else if (confirmedAmbiguous.quantitaIngresso > MAX_SAFE_GRAMS) {
+      errors.quantitaIngresso = 'Quantità fuori limite massimo assoluto consentito.';
     } else {
+      ingressoGrams = confirmedAmbiguous.quantitaIngresso;
+      ingressoExplicitlyConfirmed = true;
       normalized.quantitaIngresso = formatGramsToIt(ingressoGrams);
       normalized.quantitaIngressoGrams = ingressoGrams;
     }
@@ -752,10 +791,12 @@ export function validateAndNormalizeRow(
 
   let caliGrams = 0;
   if (confirmedAmbiguous.caliMorie !== undefined && Number.isInteger(confirmedAmbiguous.caliMorie)) {
-    caliGrams = confirmedAmbiguous.caliMorie;
-    if (caliGrams < 0) {
+    if (confirmedAmbiguous.caliMorie < 0) {
       errors.caliMorie = 'I cali e morie non possono essere negativi.';
+    } else if (confirmedAmbiguous.caliMorie > MAX_SAFE_GRAMS) {
+      errors.caliMorie = 'Valore cali e morie fuori limite massimo assoluto consentito.';
     } else {
+      caliGrams = confirmedAmbiguous.caliMorie;
       normalized.caliMorie = formatGramsToIt(caliGrams);
       normalized.caliMorieGrams = caliGrams;
     }
@@ -781,6 +822,41 @@ export function validateAndNormalizeRow(
       const outGramsKey = regType === 'cdm' ? 'quantitaUscitaGrams' : 'pesoConfezionatoGrams';
       normalized[outGramsKey] = netGrams;
       normalized[outKey] = formatGramsToIt(netGrams);
+
+      const uscitaExplicitlyConfirmed =
+        confirmedAmbiguous[outKey] !== undefined &&
+        Number.isInteger(confirmedAmbiguous[outKey]) &&
+        confirmedAmbiguous[outKey] === netGrams &&
+        confirmedAmbiguous[outKey] <= MAX_SAFE_GRAMS;
+
+      const exceedsPlausibility =
+        ingressoGrams > plausibilityThresholdGrams || netGrams > plausibilityThresholdGrams;
+      if (exceedsPlausibility && !ingressoExplicitlyConfirmed && !uscitaExplicitlyConfirmed) {
+        const ctxLabel = regType === 'csm' ? 'spedizione CSM' : 'ingresso/uscita CDM';
+        const fmtIn = formatGramsToIt(ingressoGrams);
+        const fmtOut = formatGramsToIt(netGrams);
+        const fmtThr = formatGramsToIt(plausibilityThresholdGrams);
+        const plausMsg = `Quantità di ${ctxLabel} (${fmtIn} Kg ingresso, ${fmtOut} Kg uscita) superiore alla soglia di plausibilità (${fmtThr} Kg): conferma esplicitamente il valore se corretto.`;
+        errors.quantitaIngresso = plausMsg;
+        ambiguous.quantitaIngresso = {
+          ok: false,
+          ambiguous: true,
+          plausibilityConfirmationRequired: true,
+          thresholdGrams: plausibilityThresholdGrams,
+          candidates: [{ grams: ingressoGrams, formatted: fmtIn }],
+          error: plausMsg,
+        };
+        if (netGrams > plausibilityThresholdGrams) {
+          ambiguous[outKey] = {
+            ok: false,
+            ambiguous: true,
+            plausibilityConfirmationRequired: true,
+            thresholdGrams: plausibilityThresholdGrams,
+            candidates: [{ grams: netGrams, formatted: fmtOut }],
+            error: plausMsg,
+          };
+        }
+      }
     }
   }
 

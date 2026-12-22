@@ -51,6 +51,7 @@ import {
 } from './audit.mjs';
 import {
   EDITABLE_ROW_FIELDS,
+  DEFAULT_PLAUSIBILITY_MAX_KG,
   validateAndNormalizeRow,
   validateVenditaDirettaPayload,
   syncCdmPrintFieldsFromVendite,
@@ -1034,6 +1035,7 @@ const CONFIG_PUT_ALLOWED_ROOT_KEYS = new Set([
   'rete',
   'forzatura',
   'backup',
+  'validazione',
   'bolloCe', // ignorato e forzato a IMMUTABLE_BOLLO_CE per retrocompatibilità Vincolo 1
   'operatore',
   '_operatore',
@@ -1063,6 +1065,7 @@ const CONFIG_PUT_SUBKEY_RULES = {
     'maxPreOperazione',
     'cartellaEsterna',
   ]),
+  validazione: new Set(['sogliaPlausibilitaKg']),
 };
 
 const USER_POST_ALLOWED_KEYS = new Set([
@@ -4092,9 +4095,13 @@ export function createAppServer({
             );
           }
 
+          const getPlausibilityThresholdKg = () =>
+            appConfig?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG;
+
           const valRes = validateAndNormalizeRow(type, candidatePayload, draftState[listKey], {
             consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
             confirmedAmbiguous: payload._confirmedAmbiguous || {},
+            sogliaPlausibilitaKg: getPlausibilityThresholdKg(),
             todayYmd: currentLocalTodayYmd(),
           });
 
@@ -4126,6 +4133,7 @@ export function createAppServer({
                 defaultDate: valRes.normalized.data,
                 consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
                 confirmedAmbiguousQuantita: payload._confirmedAmbiguous?._venditaQuantita,
+                sogliaPlausibilitaKg: getPlausibilityThresholdKg(),
                 todayYmd: currentLocalTodayYmd(),
               }
             );
@@ -4519,6 +4527,8 @@ export function createAppServer({
 
             const valRett = validateAndNormalizeRow(type, baseRettifica, draftState[listKey], {
               consentiDateFuture: true,
+              confirmedAmbiguous: payload.datiRettifica?._confirmedAmbiguous || payload._confirmedAmbiguous || {},
+              sogliaPlausibilitaKg: appConfig?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
             });
             if (!valRett.ok) {
               return abort(
@@ -4526,6 +4536,7 @@ export function createAppServer({
                   ok: false,
                   error: 'Dati della riga sostitutiva non validi.',
                   errors: valRett.errors,
+                  ambiguous: valRett.ambiguous,
                 })
               );
             }
@@ -4832,6 +4843,7 @@ export function createAppServer({
               excludeRowId: id,
               consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
               confirmedAmbiguous: payload._confirmedAmbiguous || {},
+              sogliaPlausibilitaKg: appConfig?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
               todayYmd: currentLocalTodayYmd(),
             });
 
@@ -5089,6 +5101,7 @@ export function createAppServer({
             defaultDate: cdmRow.data || currentLocalTodayYmd(),
             consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
             confirmedAmbiguousQuantita: payload._confirmedAmbiguousQuantita,
+            sogliaPlausibilitaKg: appConfig?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
             todayYmd: currentLocalTodayYmd(),
           });
           if (!saleVal.ok) {
@@ -5408,14 +5421,17 @@ export function createAppServer({
 
           const valRes = validateAndNormalizeRow('csm', rawCsm, draftState.csmRows, {
             consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
+            confirmedAmbiguous: payload._confirmedAmbiguous || {},
+            sogliaPlausibilitaKg: appConfig?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
             todayYmd: currentLocalTodayYmd(),
           });
           if (!valRes.ok) {
             return abort(
               sendJson(res, 422, {
                 ok: false,
-                error: 'Impossibile completare il trasferimento al CSM.',
+                error: Object.values(valRes.errors)[0] || 'Impossibile completare il trasferimento al CSM.',
                 errors: valRes.errors,
+                ambiguous: valRes.ambiguous,
               })
             );
           }

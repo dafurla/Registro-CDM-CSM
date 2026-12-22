@@ -3,6 +3,8 @@ import path from 'path';
 import net from 'net';
 import { DEFAULT_DATA_DIR, atomicWriteText, atomicWriteTextSync } from './store.mjs';
 import { normalizeForzaturaPolicyConfig } from './forzatura.mjs';
+import { MAX_SAFE_KG } from './numbers.mjs';
+import { DEFAULT_PLAUSIBILITY_MAX_KG } from './validation.mjs';
 
 /**
  * Vincolo inderogabile 1: il bollo CE nell'ovale è sempre e solo "UE IT/41 CDM".
@@ -95,6 +97,9 @@ export function createDefaultConfig() {
       maxGiornalieri: 30,
       maxPreOperazione: 20,
       cartellaEsterna: '',
+    },
+    validazione: {
+      sogliaPlausibilitaKg: DEFAULT_PLAUSIBILITY_MAX_KG,
     },
   };
 }
@@ -315,6 +320,23 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     cartellaEsterna: cartellaEsterna.includes('\0') ? '' : cartellaEsterna.slice(0, 512),
   };
 
+  const srcValidazione = {
+    ...defaults.validazione,
+    ...(baseConfig?.validazione || {}),
+    ...(input?.validazione || {}),
+  };
+  const rawSogliaPlaus = Number(srcValidazione.sogliaPlausibilitaKg);
+  if (!Number.isInteger(rawSogliaPlaus) || rawSogliaPlaus < 1 || rawSogliaPlaus > MAX_SAFE_KG) {
+    errors['validazione.sogliaPlausibilitaKg'] =
+      `La soglia di plausibilità per riga deve essere un intero compreso tra 1 e ${MAX_SAFE_KG} Kg.`;
+  }
+  const validazione = {
+    sogliaPlausibilitaKg:
+      Number.isInteger(rawSogliaPlaus) && rawSogliaPlaus >= 1 && rawSogliaPlaus <= MAX_SAFE_KG
+        ? rawSogliaPlaus
+        : defaults.validazione.sogliaPlausibilitaKg,
+  };
+
   const config = {
     schemaVersion: 1,
     bolloCe: IMMUTABLE_BOLLO_CE, // Mai modificabile (Vincolo 1)
@@ -328,6 +350,7 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     rete,
     forzatura,
     backup,
+    validazione,
   };
 
   return {

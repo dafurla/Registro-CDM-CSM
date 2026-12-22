@@ -8,6 +8,7 @@ import {
 import {
   CELL_SPECS,
   EDITABLE_ROW_FIELDS,
+  DEFAULT_PLAUSIBILITY_MAX_KG,
   validateAndNormalizeRow,
   suggestNextPartitaForYear,
   composeCdmNoteForPdf,
@@ -709,6 +710,7 @@ function renderEntryFieldFeedback(type, formEl, showRequiredErrors = false) {
   const res = validateAndNormalizeRow(type, candidate, rows, {
     consentiDateFuture: Boolean(appState.settings?.general?.consentiDateFuture),
     confirmedAmbiguous: entryConfirmedAmbiguous,
+    sogliaPlausibilitaKg: appState.config?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
   });
 
   const allKeys = [
@@ -3374,6 +3376,7 @@ function bindGlobalEvents() {
     const localVal = validateAndNormalizeRow(type, row, rows, {
       excludeRowId: rowId,
       consentiDateFuture: Boolean(appState.settings?.general?.consentiDateFuture),
+      sogliaPlausibilitaKg: appState.config?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
     });
     inp.classList.toggle('input-invalid', Boolean(localVal.errors[key]));
     inp.title = localVal.errors[key] || localVal.warnings[key] || '';
@@ -3455,6 +3458,16 @@ function bindGlobalEvents() {
               });
             });
             return;
+          }
+          if (res.status === 422 && out.ambiguous?.quantitaIngresso?.candidates?.length && !extra._confirmedAmbiguous) {
+            const cand = out.ambiguous.quantitaIngresso.candidates[0];
+            if (confirm(`${out.ambiguous.quantitaIngresso.error}\n\nConfermi il salvataggio di ${cand.formatted} Kg?`)) {
+              await sendUpdate({
+                ...extra,
+                _confirmedAmbiguous: { quantitaIngresso: cand.grams },
+              });
+              return;
+            }
           }
           if (!res.ok || !out.ok) {
             setSaveStatus('⚠ Errore validazione riga', '#fca5a5');
@@ -3614,6 +3627,16 @@ function bindGlobalEvents() {
             });
           });
           return;
+        }
+        if (res.status === 422 && out.ambiguous?.quantitaIngresso?.candidates?.length && !extra._confirmedAmbiguous) {
+          const cand = out.ambiguous.quantitaIngresso.candidates[0];
+          if (confirm(`${out.ambiguous.quantitaIngresso.error}\n\nConfermi il trasferimento di ${cand.formatted} Kg?`)) {
+            await doTransfer({
+              ...extra,
+              _confirmedAmbiguous: { quantitaIngresso: cand.grams },
+            });
+            return;
+          }
         }
         if (!res.ok || !out.ok) {
           showToast(`⚠️ ${out.error || 'Impossibile trasferire la partita'}`);
@@ -3876,6 +3899,17 @@ function bindGlobalEvents() {
           });
         });
         return;
+      }
+
+      if (res.status === 422 && out.ambiguous?.quantita?.candidates?.length && !extra._confirmedAmbiguousQuantita) {
+        const cand = out.ambiguous.quantita.candidates[0];
+        if (confirm(`${out.ambiguous.quantita.error}\n\nConfermi la registrazione di ${cand.formatted} Kg?`)) {
+          await submitSale({
+            ...extra,
+            _confirmedAmbiguousQuantita: cand.grams,
+          });
+          return;
+        }
       }
 
       if (!res.ok || !out.ok) {

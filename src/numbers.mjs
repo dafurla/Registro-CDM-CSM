@@ -26,7 +26,8 @@
  */
 
 export const GRAMS_PER_KG = 1000;
-const MAX_SAFE_KG = 900_000_000; // 900.000 tonnellate -> ampiamente entro Number.MAX_SAFE_INTEGER in grammi
+export const MAX_SAFE_KG = 900_000_000; // 900.000 tonnellate -> hard limit assoluto entro Number.MAX_SAFE_INTEGER in grammi
+export const MAX_SAFE_GRAMS = MAX_SAFE_KG * GRAMS_PER_KG;
 
 function partsToGrams(intDigits, decDigits = '') {
   const cleanInt = intDigits.replace(/^0+(?=\d)/, '') || '0';
