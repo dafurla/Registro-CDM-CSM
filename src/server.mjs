@@ -23,6 +23,7 @@ import {
   loadStoreWithMeta,
   saveStore,
   withStoreLock,
+  waitForStoreIdle,
   normalizeStoreShape,
   syncCatalogsAndFlatArrays,
   formatDestinatarioDisplay,
@@ -38,6 +39,7 @@ import { migrateArchiveOnDisk, migrateStateObject, CURRENT_SCHEMA_VERSION } from
 import {
   appendAuditEvent,
   appendAuditEventSync,
+  waitForAuditIdle,
   readAuditEvents,
   ensureAuditChainSealedSync,
   verifyAuditChain,
@@ -295,6 +297,24 @@ function applyServerTimeouts(srv) {
   srv.headersTimeout = 15_000;
   srv.requestTimeout = 30_000;
   srv.keepAliveTimeout = 5_000;
+  // M8: gestione esplicita di clientError (richieste HTTP malformate su socket TCP) con 400 e chiusura pulita
+  srv.on('clientError', (err, socket) => {
+    if (err?.code === 'ECONNRESET' || !socket || !socket.writable) {
+      try {
+        socket?.destroy();
+      } catch {}
+      return;
+    }
+    try {
+      socket.end(
+        'HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 21\r\n\r\nRichiesta non valida.'
+      );
+    } catch {
+      try {
+        socket.destroy();
+      } catch {}
+    }
+  });
   return srv;
 }
 
@@ -1356,7 +1376,9 @@ export function createAppServer({
   forzaturaBackoffMs = undefined,
   authClockFn = () => Date.now(),
   loginAuditThrottleMs = 30_000,
+  staticStreamFactory = (filePath) => fs.createReadStream(filePath),
 } = {}) {
+  let shuttingDownApp = false;
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
   let apiTokens = loadApiTokensSync(dataDir);
@@ -2100,6 +2122,13 @@ export function createAppServer({
 
   const innerRequestHandler = async (req, res) => {
     applySecurityHeaders(res, isHttps);
+    if (shuttingDownApp) {
+      res.setHeader('Connection', 'close');
+      return sendJson(res, 503, {
+        ok: false,
+        error: 'Arresto ordinato del server in corso: attendi il completamento delle operazioni.',
+      });
+    }
     try {
       if (typeof req.url !== 'string' || req.url.length > MAX_URL_LENGTH) {
         return sendJson(res, 400, { ok: false, error: 'URL della richiesta troppo lungo o non valido.' });
@@ -2642,12 +2671,19 @@ export function createAppServer({
           return sendJson(res, 404, { error: 'Modulo condiviso non trovato' });
         }
         const modPath = path.join(__dirname, modName);
-        const code = await fs.promises.readFile(modPath, 'utf8');
-        res.writeHead(200, {
-          'Content-Type': 'application/javascript; charset=utf-8',
-          'Cache-Control': 'no-cache',
-        });
-        return res.end(code, 'utf8');
+        try {
+          const code = await fs.promises.readFile(modPath, 'utf8');
+          res.writeHead(200, {
+            'Content-Type': 'application/javascript; charset=utf-8',
+            'Cache-Control': 'no-cache',
+          });
+          return res.end(code, 'utf8');
+        } catch (modErr) {
+          const status = modErr?.code === 'ENOENT' ? 404 : 500;
+          return sendJson(res, status, {
+            error: status === 404 ? 'Modulo condiviso non trovato' : 'Errore lettura modulo condiviso.',
+          });
+        }
       }
 
       // Controllo accesso centralizzato per tutte le API quando l'autenticazione multi-postazione è attiva (3.5 + M7)
@@ -5797,26 +5833,104 @@ export function createAppServer({
           'modelli',
           origMatch[1] === 'cdm' ? 'Modello_CDM_Originale.pdf' : 'Modello_CSM_Originale.pdf'
         );
-        const data = fs.readFileSync(file);
-        res.writeHead(200, { 'Content-Type': 'application/pdf' });
-        return res.end(data);
+        try {
+          const data = await fs.promises.readFile(file);
+          res.writeHead(200, { 'Content-Type': 'application/pdf' });
+          return res.end(data);
+        } catch (tplErr) {
+          const status = tplErr?.code === 'ENOENT' ? 404 : 500;
+          return sendJson(res, status, {
+            error: status === 404 ? 'Modello PDF non trovato.' : 'Errore caricamento modello PDF.',
+          });
+        }
       }
 
-      // Static files from public/ (solo GET / HEAD)
+      // Static files from public/ (solo GET / HEAD) con gestione errori stream e chiusura client (M8)
       if (req.method === 'GET' || req.method === 'HEAD') {
         const filePath = resolveSafePublicFile(pathname);
         if (filePath) {
           const ext = path.extname(filePath).toLowerCase();
           const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-          if (ext === '.html') {
-            res.setHeader('Content-Security-Policy', PAGE_CONTENT_SECURITY_POLICY);
-            res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-          }
-          res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
           if (req.method === 'HEAD') {
-            return res.end();
+            try {
+              await fs.promises.stat(filePath);
+              if (ext === '.html') {
+                res.setHeader('Content-Security-Policy', PAGE_CONTENT_SECURITY_POLICY);
+                res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+              }
+              res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
+              return res.end();
+            } catch (headErr) {
+              const status = headErr?.code === 'ENOENT' ? 404 : 500;
+              return sendJson(res, status, {
+                error: status === 404 ? 'Risorsa non trovata' : 'Errore accesso file statico.',
+              });
+            }
           }
-          return fs.createReadStream(filePath).pipe(res);
+
+          return await new Promise((resolve) => {
+            let settled = false;
+            const finish = () => {
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+            };
+
+            let stream;
+            try {
+              stream = staticStreamFactory(filePath);
+            } catch (syncStreamErr) {
+              if (!res.headersSent && !res.destroyed) {
+                const status = syncStreamErr?.code === 'ENOENT' ? 404 : 500;
+                sendJson(res, status, {
+                  error: status === 404 ? 'Risorsa non trovata' : 'Errore apertura file statico.',
+                });
+              }
+              finish();
+              return;
+            }
+
+            let pipingStarted = false;
+            const beginPiping = () => {
+              if (pipingStarted || settled) return;
+              pipingStarted = true;
+              if (res.destroyed || res.writableEnded) {
+                if (!stream.destroyed) stream.destroy();
+                finish();
+                return;
+              }
+              if (!res.headersSent) {
+                if (ext === '.html') {
+                  res.setHeader('Content-Security-Policy', PAGE_CONTENT_SECURITY_POLICY);
+                  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+                }
+                res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-cache' });
+              }
+              stream.pipe(res);
+            };
+
+            stream.once('open', beginPiping);
+            stream.once('error', (streamErr) => {
+              if (!res.headersSent && !res.destroyed) {
+                const status = streamErr?.code === 'ENOENT' ? 404 : 500;
+                sendJson(res, status, {
+                  error:
+                    status === 404
+                      ? 'Risorsa non trovata'
+                      : 'Errore durante la lettura del file statico.',
+                });
+              } else if (!res.destroyed) {
+                res.destroy();
+              }
+              finish();
+            });
+            res.once('close', () => {
+              if (!stream.destroyed) stream.destroy();
+              finish();
+            });
+            res.once('finish', finish);
+          });
         }
       }
 
@@ -5856,6 +5970,16 @@ export function createAppServer({
     },
     getConfig() {
       return appConfig;
+    },
+    beginShutdown() {
+      shuttingDownApp = true;
+    },
+    async drainWritesAndAudit(timeoutMs = 5000) {
+      await waitForStoreIdle(dataDir, timeoutMs);
+      try {
+        await flushPendingAuditQueue();
+      } catch {}
+      await waitForAuditIdle(dataDir, timeoutMs);
     },
     runShutdownExternalBackupSync() {
       const extDir = String(appConfig?.backup?.cartellaEsterna || '').trim();
@@ -5999,6 +6123,7 @@ export async function startServer({
   forzaturaBackoffMs = undefined,
   authClockFn = undefined,
   loginAuditThrottleMs = undefined,
+  staticStreamFactory = undefined,
 } = {}) {
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -6120,6 +6245,7 @@ export async function startServer({
       ...(forzaturaBackoffMs ? { forzaturaBackoffMs } : {}),
       ...(authClockFn ? { authClockFn } : {}),
       ...(loginAuditThrottleMs !== undefined ? { loginAuditThrottleMs } : {}),
+      ...(staticStreamFactory ? { staticStreamFactory } : {}),
     });
 
     if (insecureHttpLan) {
@@ -6135,6 +6261,43 @@ export async function startServer({
       ? applyServerTimeouts(https.createServer(tlsCredentials, app.requestHandler))
       : app.server;
     const proto = useHttps ? 'https' : 'http';
+
+    let shutdownPromise = null;
+    const shutdown = ({ timeoutMs = 5000 } = {}) => {
+      if (shutdownPromise) return shutdownPromise;
+      shutdownPromise = (async () => {
+        app.beginShutdown();
+        const closePromise = new Promise((resolve) => {
+          if (!server.listening) {
+            resolve();
+            return;
+          }
+          server.close(() => resolve());
+        });
+        if (typeof server.closeIdleConnections === 'function') {
+          try {
+            server.closeIdleConnections();
+          } catch {}
+        }
+        await app.drainWritesAndAudit(timeoutMs);
+        let closeTimer = null;
+        await Promise.race([
+          closePromise,
+          new Promise((resolve) => {
+            closeTimer = setTimeout(resolve, Math.max(100, Number(timeoutMs) || 5000));
+            if (typeof closeTimer.unref === 'function') closeTimer.unref();
+          }),
+        ]);
+        if (closeTimer) clearTimeout(closeTimer);
+        app.stopBackgroundTimers();
+        app.runShutdownExternalBackupSync();
+        instanceLock.releaseSync();
+        try {
+          if (fs.existsSync(portFile)) fs.unlinkSync(portFile);
+        } catch {}
+      })();
+      return shutdownPromise;
+    };
 
     const tryListen = (port) =>
       new Promise((resolve, reject) => {
@@ -6189,6 +6352,7 @@ export async function startServer({
             protocol: proto,
             portFile,
             lockFile: instanceLock.lockFile,
+            shutdown,
           });
         };
 
@@ -6213,18 +6377,79 @@ export async function startServer({
   }
 }
 
+/**
+ * M8: Registra gli handler di processo per shutdown ordinato su SIGINT, SIGTERM, SIGBREAK (Windows)
+ * ed errori fatali globali (`uncaughtException`, `unhandledRejection`) con drenaggio del lock,
+ * rilascio del lockfile ed exit code != 0 in caso di eccezione non gestita.
+ */
+export function installProcessSignalAndErrorHandlers({
+  shutdownFn,
+  exitFn = (code) => process.exit(code),
+  logger = console,
+  timeoutMs = 5000,
+} = {}) {
+  let handlingExit = false;
+
+  const runControlledExit = (exitCode, label, errOrSignal = null) => {
+    if (handlingExit) return;
+    handlingExit = true;
+
+    if (exitCode !== 0) {
+      const detail =
+        errOrSignal instanceof Error
+          ? `${errOrSignal.stack || errOrSignal.message}`
+          : String(errOrSignal ?? 'errore sconosciuto');
+      logger.error(`[ERRORE FATALE PROCESSO] ${label}: ${detail}`);
+    }
+
+    const hardWatchdog = setTimeout(() => {
+      exitFn(exitCode);
+    }, Math.max(500, Number(timeoutMs) || 5000) + 500);
+    if (typeof hardWatchdog.unref === 'function') hardWatchdog.unref();
+
+    Promise.resolve(
+      typeof shutdownFn === 'function' ? shutdownFn({ reason: label, timeoutMs }) : undefined
+    )
+      .catch((shutErr) => {
+        logger.error('[ERRORE DURANTE SHUTDOWN ORDINATO]', shutErr);
+      })
+      .finally(() => {
+        clearTimeout(hardWatchdog);
+        exitFn(exitCode);
+      });
+  };
+
+  const onSigint = () => runControlledExit(0, 'SIGINT');
+  const onSigterm = () => runControlledExit(0, 'SIGTERM');
+  const onSigbreak = () => runControlledExit(0, 'SIGBREAK');
+  const onUncaught = (err, origin) =>
+    runControlledExit(1, `uncaughtException (${origin || 'process'})`, err);
+  const onUnhandled = (reason) => runControlledExit(1, 'unhandledRejection', reason);
+
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  if (process.platform === 'win32') {
+    process.on('SIGBREAK', onSigbreak);
+  }
+  process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUnhandled);
+
+  return function uninstallHandlers() {
+    process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
+    if (process.platform === 'win32') {
+      process.removeListener('SIGBREAK', onSigbreak);
+    }
+    process.removeListener('uncaughtException', onUncaught);
+    process.removeListener('unhandledRejection', onUnhandled);
+  };
+}
+
 const isMainModule = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMainModule) {
   startServer()
-    .then(({ server }) => {
-      let shuttingDown = false;
-      const shutdown = () => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        server.close(() => process.exit(0));
-      };
-      process.on('SIGINT', shutdown);
-      process.on('SIGTERM', shutdown);
+    .then(({ shutdown }) => {
+      installProcessSignalAndErrorHandlers({ shutdownFn: shutdown });
     })
     .catch((err) => {
       console.error(`\n[ERRORE CRITICO] ${err.message}\n`);

@@ -21,6 +21,26 @@ function withAuditLock(dataDir, fn) {
   return next;
 }
 
+export async function waitForAuditIdle(dataDir = DEFAULT_DATA_DIR, timeoutMs = 5000) {
+  const key = path.resolve(dataDir);
+  const pending = auditLocks.get(key);
+  if (!pending) return true;
+  let timer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.max(50, Number(timeoutMs) || 5000));
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  const ok = await Promise.race([
+    pending.then(
+      () => true,
+      () => true
+    ),
+    timeoutPromise,
+  ]);
+  if (timer) clearTimeout(timer);
+  return ok;
+}
+
 export function sha256Hex(input) {
   return crypto.createHash('sha256').update(input, typeof input === 'string' ? 'utf8' : undefined).digest('hex');
 }

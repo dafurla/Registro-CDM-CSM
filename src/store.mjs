@@ -497,6 +497,29 @@ export function withStoreLock(dataDir, taskFn) {
   return next;
 }
 
+/**
+ * M8: Attende il completamento delle scritture già in coda su `dataDir` con timeout di sicurezza.
+ */
+export async function waitForStoreIdle(dataDir = DEFAULT_DATA_DIR, timeoutMs = 5000) {
+  const key = path.resolve(dataDir);
+  const pending = storeLocks.get(key);
+  if (!pending) return true;
+  let timer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), Math.max(50, Number(timeoutMs) || 5000));
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  const ok = await Promise.race([
+    pending.then(
+      () => true,
+      () => true
+    ),
+    timeoutPromise,
+  ]);
+  if (timer) clearTimeout(timer);
+  return ok;
+}
+
 async function ensureDailyRotatingBackup(dataDir, fallbackData, now = new Date(), maxBackups = MAX_DAILY_BACKUPS) {
   const backupDir = path.join(dataDir, 'backup');
   await fs.promises.mkdir(backupDir, { recursive: true });
