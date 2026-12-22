@@ -104,9 +104,10 @@ test('1.3 Divieto cancellazione fisica, storno con rettifica, blocco righe stamp
       assert.ok(azioni.includes('RETTIFICA_RIGA'));
 
       // 6) Verifica resa PDF della riga annullata: barratura orizzontale + dicitura ANNULLATA
+      const cdmRowsSync = (await (await fetch(`http://127.0.0.1:${port}/api/rows/cdm`)).json()).rows;
       const pdfBuf = generateRegisterPdf({
         type: 'cdm',
-        rows: stornoBody.rows,
+        rows: cdmRowsSync,
         options: { includeCover: false },
       });
       const streamText = inflateAllStreams(pdfBuf);

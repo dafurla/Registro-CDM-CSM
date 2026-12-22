@@ -587,15 +587,300 @@ export function appendAuditEventSync(
   return record;
 }
 
+const AUDIT_REVERSE_CHUNK_BYTES = 64 * 1024;
+const auditLookupIndexCache = new Map(); // resolvedDataDir -> { segmentsMeta, byIdRiga, byPartita }
+
+function normalizeAuditPartitaKey(val) {
+  const s = String(val ?? '').trim().toLowerCase();
+  if (!s || s === '-' || s === '—') return '';
+  return s;
+}
+
+function addLookupIndexEntry(map, key, loc) {
+  if (!key) return;
+  let arr = map.get(key);
+  if (!arr) {
+    arr = [];
+    map.set(key, arr);
+  }
+  arr.push(loc);
+}
+
+function extractPartitaKeysFromRecord(rec) {
+  const keys = new Set();
+  const p0 = normalizeAuditPartitaKey(rec?.partita);
+  if (p0) keys.add(p0);
+  const p1 = normalizeAuditPartitaKey(rec?.prima?.partitaCdm);
+  if (p1) keys.add(p1);
+  const p2 = normalizeAuditPartitaKey(rec?.dopo?.partitaCdm);
+  if (p2) keys.add(p2);
+  const p3 = normalizeAuditPartitaKey(rec?.dettagli?.partitaCdm);
+  if (p3) keys.add(p3);
+  return keys;
+}
+
+function indexParsedRecordLocation(cacheEntry, rec, loc) {
+  if (!rec || typeof rec !== 'object') return;
+  if (rec.idRiga) {
+    addLookupIndexEntry(cacheEntry.byIdRiga, String(rec.idRiga), loc);
+  }
+  for (const pKey of extractPartitaKeysFromRecord(rec)) {
+    addLookupIndexEntry(cacheEntry.byPartita, pKey, loc);
+  }
+  // Indicizza anche le righe interne di CONFERMA_STAMPA (dettagli.righe)
+  if (Array.isArray(rec.dettagli?.righe)) {
+    for (const mr of rec.dettagli.righe) {
+      if (mr?.id) addLookupIndexEntry(cacheEntry.byIdRiga, String(mr.id), loc);
+      const mp = normalizeAuditPartitaKey(mr?.partita);
+      if (mp) addLookupIndexEntry(cacheEntry.byPartita, mp, loc);
+    }
+  }
+}
+
 /**
- * Legge gli eventi dell'audit log (attraverso `audit.log` e gli eventuali segmenti ruotati)
- * dal più recente al più vecchio e allega l'esito della verifica della catena di hash (`events.integrity`).
+ * B3: Costruisce o aggiorna incrementalmente a blocchi da 64 KB un indice leggero in memoria
+ * (solo offset/lunghezza byte su file, senza trattenere gli oggetti JSON) per ricerche istantanee su `idRiga` e `partita`.
+ */
+async function syncAuditLookupIndex(dataDir = DEFAULT_DATA_DIR) {
+  const dirKey = path.resolve(dataDir);
+  const segments = listAuditSegmentFilesSync(dataDir);
+  let entry = auditLookupIndexCache.get(dirKey);
+
+  let mustReset = !entry;
+  if (entry) {
+    const currentSet = new Set(segments);
+    for (const [trackedSeg, meta] of entry.segmentsMeta.entries()) {
+      if (!currentSet.has(trackedSeg)) {
+        mustReset = true;
+        break;
+      }
+      const segPath = path.join(dataDir, trackedSeg);
+      try {
+        const st = await fs.promises.stat(segPath);
+        if (st.size < meta.indexedBytes) {
+          mustReset = true;
+          break;
+        }
+        // Se la dimensione non è cresciuta ma mtime è cambiato (es. modifica del file nei test), ricostruisce
+        if (st.size === meta.indexedBytes && st.mtimeMs !== meta.mtimeMs) {
+          mustReset = true;
+          break;
+        }
+      } catch {
+        mustReset = true;
+        break;
+      }
+    }
+  }
+
+  if (mustReset) {
+    entry = {
+      segmentsMeta: new Map(),
+      byIdRiga: new Map(),
+      byPartita: new Map(),
+    };
+    auditLookupIndexCache.set(dirKey, entry);
+  }
+
+  const chunkBuf = Buffer.allocUnsafe(AUDIT_REVERSE_CHUNK_BYTES);
+  for (const segName of segments) {
+    const segPath = path.join(dataDir, segName);
+    let st;
+    try {
+      st = await fs.promises.stat(segPath);
+    } catch {
+      continue;
+    }
+    const prevMeta = entry.segmentsMeta.get(segName);
+    const startOffset = prevMeta ? prevMeta.indexedBytes : 0;
+    if (st.size <= startOffset) {
+      if (prevMeta) prevMeta.mtimeMs = st.mtimeMs;
+      else entry.segmentsMeta.set(segName, { indexedBytes: st.size, mtimeMs: st.mtimeMs });
+      continue;
+    }
+
+    let fh = null;
+    let filePos = startOffset;
+    let lineStartOffset = startOffset;
+    let carry = Buffer.alloc(0);
+    let lastCompleteEnd = startOffset;
+
+    try {
+      fh = await fs.promises.open(segPath, 'r');
+      while (filePos < st.size) {
+        const toRead = Math.min(AUDIT_REVERSE_CHUNK_BYTES, st.size - filePos);
+        const { bytesRead } = await fh.read(chunkBuf, 0, toRead, filePos);
+        if (bytesRead <= 0) break;
+        const slice = Buffer.from(chunkBuf.subarray(0, bytesRead));
+        filePos += bytesRead;
+
+        const combined = carry.length > 0 ? Buffer.concat([carry, slice]) : slice;
+        let searchFrom = 0;
+        while (searchFrom < combined.length) {
+          const nlIdx = combined.indexOf(0x0a, searchFrom);
+          if (nlIdx === -1) break;
+          const lineBytes = combined.subarray(searchFrom, nlIdx + 1);
+          const byteLen = lineBytes.length;
+          const trimmed = lineBytes.toString('utf8').trim();
+          if (trimmed) {
+            try {
+              const rec = JSON.parse(trimmed);
+              indexParsedRecordLocation(entry, rec, {
+                segName,
+                offset: lineStartOffset,
+                length: byteLen,
+              });
+            } catch {
+              // Ignora righe JSON malformate nell'indice; verifyAuditChain le segnala
+            }
+          }
+          lineStartOffset += byteLen;
+          lastCompleteEnd = lineStartOffset;
+          searchFrom = nlIdx + 1;
+        }
+        carry = searchFrom < combined.length ? combined.subarray(searchFrom) : Buffer.alloc(0);
+      }
+
+      // Eventuale ultima riga priva di newline finale
+      if (carry.length > 0) {
+        const trimmed = carry.toString('utf8').trim();
+        if (trimmed) {
+          try {
+            const rec = JSON.parse(trimmed);
+            indexParsedRecordLocation(entry, rec, {
+              segName,
+              offset: lineStartOffset,
+              length: carry.length,
+            });
+            lastCompleteEnd = lineStartOffset + carry.length;
+          } catch {}
+        }
+      }
+    } finally {
+      if (fh) await fh.close();
+    }
+
+    const refreshedStat = await fs.promises.stat(segPath).catch(() => st);
+    entry.segmentsMeta.set(segName, {
+      indexedBytes: lastCompleteEnd,
+      mtimeMs: refreshedStat.mtimeMs,
+    });
+  }
+
+  return entry;
+}
+
+async function readIndexedAuditLocations(dataDir, locations, { limit = Infinity, registro = '', partitaNorm = '', idRiga = '' } = {}) {
+  if (!locations || locations.length === 0) return { records: [], windowErrors: [] };
+  const bySegHandles = new Map();
+  const records = [];
+  const windowErrors = [];
+
+  try {
+    for (let i = locations.length - 1; i >= 0 && records.length < limit; i--) {
+      const loc = locations[i];
+      let fh = bySegHandles.get(loc.segName);
+      if (!fh) {
+        const segPath = path.join(dataDir, loc.segName);
+        if (!fs.existsSync(segPath)) continue;
+        fh = await fs.promises.open(segPath, 'r');
+        bySegHandles.set(loc.segName, fh);
+      }
+      const buf = Buffer.allocUnsafe(loc.length);
+      const { bytesRead } = await fh.read(buf, 0, loc.length, loc.offset);
+      if (bytesRead <= 0) continue;
+      const trimmed = buf.subarray(0, bytesRead).toString('utf8').trim();
+      if (!trimmed) continue;
+      let obj;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        windowErrors.push(`Record JSON corrotto in ${loc.segName} @ offset ${loc.offset}.`);
+        continue;
+      }
+      if (typeof obj.hash === 'string' && Number.isInteger(obj.seq)) {
+        const expectedHash = computeAuditRecordHash(obj);
+        if (obj.hash !== expectedHash) {
+          windowErrors.push(
+            `Manomissione rilevata in ${loc.segName} (seq ${obj.seq}): hash SHA-256 non corrisponde al contenuto.`
+          );
+        }
+      }
+      if (registro && obj.registro !== registro) continue;
+      if (idRiga && obj.idRiga !== idRiga) continue;
+      if (partitaNorm) {
+        const recPartite = extractPartitaKeysFromRecord(obj);
+        if (!recPartite.has(partitaNorm)) continue;
+      }
+      records.push(obj);
+    }
+  } finally {
+    for (const fh of bySegHandles.values()) {
+      await fh.close().catch(() => {});
+    }
+  }
+
+  return { records, windowErrors };
+}
+
+/**
+ * B3: Recupera tutti gli eventi audit pertinenti a una partita CDM e alle sue righe CDM/CSM collegate
+ * tramite l'indice leggero in byte-offset, evitando di caricare in memoria interi log da 100.000+ eventi.
+ */
+export async function queryAuditEventsForPartitaHistory(
+  dataDir = DEFAULT_DATA_DIR,
+  { partitaNames = [], rowIds = [] } = {}
+) {
+  const segments = listAuditSegmentFilesSync(dataDir);
+  if (segments.length === 0) return [];
+
+  const idx = await syncAuditLookupIndex(dataDir);
+  const locMap = new Map(); // "segName:offset" -> loc
+  for (const rawId of rowIds) {
+    if (!rawId) continue;
+    const list = idx.byIdRiga.get(String(rawId)) || [];
+    for (const loc of list) {
+      locMap.set(`${loc.segName}:${loc.offset}`, loc);
+    }
+  }
+  for (const rawP of partitaNames) {
+    const pKey = normalizeAuditPartitaKey(rawP);
+    if (!pKey) continue;
+    const list = idx.byPartita.get(pKey) || [];
+    for (const loc of list) {
+      locMap.set(`${loc.segName}:${loc.offset}`, loc);
+    }
+  }
+
+  const segOrder = new Map(segments.map((s, i) => [s, i]));
+  const sortedLocs = Array.from(locMap.values()).sort((a, b) => {
+    const sa = segOrder.get(a.segName) ?? 0;
+    const sb = segOrder.get(b.segName) ?? 0;
+    return sa !== sb ? sa - sb : a.offset - b.offset;
+  });
+
+  const { records } = await readIndexedAuditLocations(dataDir, sortedLocs, { limit: Infinity });
+  return records;
+}
+
+/**
+ * B3: Legge a blocchi da 64 KB dalla coda del file (`reverse read`) gli eventi dell'audit log
+ * (attraverso `audit.log` e gli eventuali segmenti ruotati) dal più recente al più vecchio,
+ * fermandosi non appena raggiunge `limit` senza caricare l'intero file in memoria.
+ * Se sono specificati `idRiga` o `partita`, usa l'indice leggero di offset byte (`syncAuditLookupIndex`).
+ * Allega l'esito della verifica d'integrità (`events.integrity`):
+ * - `verifyChain: 'window'` (default veloce O(limit)): verifica `data/audit.head` contro la coda del file e
+ *   controlla hash SHA-256 + continuità `prevHash`/`seq` di tutti i record letti nella finestra;
+ * - `verifyChain: true`: esegue la scansione integrale `verifyAuditChain` su tutti i segmenti.
  */
 export async function readAuditEvents(
   dataDir = DEFAULT_DATA_DIR,
-  { limit = 200, registro = '', idRiga = '', verifyChain = true, strict = false } = {}
+  { limit = 200, registro = '', idRiga = '', partita = '', verifyChain = 'window', strict = false } = {}
 ) {
+  const effectiveLimit = Math.max(1, Number(limit) || 200);
+  const partitaNorm = normalizeAuditPartitaKey(partita);
   const segments = listAuditSegmentFilesSync(dataDir);
+
   if (segments.length === 0) {
     const empty = [];
     if (verifyChain) {
@@ -613,26 +898,169 @@ export async function readAuditEvents(
     return empty;
   }
 
+  // Fast-path indicizzato quando viene filtrato uno specifico idRiga o partita
+  if (idRiga || partitaNorm) {
+    const idx = await syncAuditLookupIndex(dataDir);
+    let candidateLocs = [];
+    if (idRiga && partitaNorm) {
+      const byId = idx.byIdRiga.get(String(idRiga)) || [];
+      const partSet = new Set(
+        (idx.byPartita.get(partitaNorm) || []).map((l) => `${l.segName}:${l.offset}`)
+      );
+      candidateLocs = byId.filter((l) => partSet.has(`${l.segName}:${l.offset}`));
+    } else if (idRiga) {
+      candidateLocs = idx.byIdRiga.get(String(idRiga)) || [];
+    } else {
+      candidateLocs = idx.byPartita.get(partitaNorm) || [];
+    }
+
+    const { records, windowErrors } = await readIndexedAuditLocations(dataDir, candidateLocs, {
+      limit: effectiveLimit,
+      registro,
+      partitaNorm,
+      idRiga,
+    });
+
+    if (verifyChain === true) {
+      const chain = await verifyAuditChain(dataDir);
+      records.integrity = {
+        ok: chain.ok,
+        truncated: chain.truncated,
+        brokenAt: chain.brokenAt,
+        errors: chain.errors,
+      };
+    } else if (verifyChain) {
+      records.integrity = {
+        ok: windowErrors.length === 0,
+        truncated: false,
+        brokenAt: null,
+        errors: windowErrors,
+      };
+    }
+    if (strict && records.integrity && !records.integrity.ok) {
+      throw new Error(records.integrity.errors[0] || 'Catena audit non valida.');
+    }
+    return records;
+  }
+
+  // Lettura inversa a blocchi da 64 KB dalla coda dei segmenti (dal più recente al più vecchio)
   const parsed = [];
-  for (let sIdx = segments.length - 1; sIdx >= 0 && parsed.length < limit; sIdx--) {
-    const segPath = path.join(dataDir, segments[sIdx]);
+  const windowErrors = [];
+  let windowTruncated = false;
+  let windowBrokenAt = null;
+  let newestScannedRecord = null;
+  let newerAdjacentRecord = null;
+
+  const chunkBuf = Buffer.allocUnsafe(AUDIT_REVERSE_CHUNK_BYTES);
+
+  for (let sIdx = segments.length - 1; sIdx >= 0 && parsed.length < effectiveLimit; sIdx--) {
+    const segName = segments[sIdx];
+    const segPath = path.join(dataDir, segName);
     if (!fs.existsSync(segPath)) continue;
-    const raw = await fs.promises.readFile(segPath, 'utf8');
-    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    for (let i = lines.length - 1; i >= 0; i--) {
-      try {
-        const obj = JSON.parse(lines[i]);
-        if (registro && obj.registro !== registro) continue;
-        if (idRiga && obj.idRiga !== idRiga) continue;
-        parsed.push(obj);
-        if (parsed.length >= limit) break;
-      } catch {
-        // Le righe corrotte vengono segnalate da verifyAuditChain
+
+    let fh = null;
+    try {
+      fh = await fs.promises.open(segPath, 'r');
+      const st = await fh.stat();
+      let pos = st.size;
+      let carryBuf = Buffer.alloc(0);
+
+      while ((pos > 0 || carryBuf.length > 0) && parsed.length < effectiveLimit) {
+        let combined;
+        if (pos > 0) {
+          const readSize = Math.min(AUDIT_REVERSE_CHUNK_BYTES, pos);
+          pos -= readSize;
+          const { bytesRead } = await fh.read(chunkBuf, 0, readSize, pos);
+          const readSlice = Buffer.from(chunkBuf.subarray(0, bytesRead));
+          combined = carryBuf.length > 0 ? Buffer.concat([readSlice, carryBuf]) : readSlice;
+        } else {
+          combined = carryBuf;
+          carryBuf = Buffer.alloc(0);
+        }
+
+        let linesBuf;
+        if (pos > 0) {
+          const firstNl = combined.indexOf(0x0a);
+          if (firstNl === -1) {
+            carryBuf = combined;
+            continue;
+          }
+          carryBuf = combined.subarray(0, firstNl);
+          linesBuf = combined.subarray(firstNl + 1);
+        } else {
+          carryBuf = Buffer.alloc(0);
+          linesBuf = combined;
+        }
+
+        const textChunk = linesBuf.toString('utf8');
+        let endIdx = textChunk.length;
+        while (endIdx > 0 && parsed.length < effectiveLimit) {
+          const prevNl = textChunk.lastIndexOf('\n', endIdx - 1);
+          const rawLine = prevNl === -1 ? textChunk.slice(0, endIdx) : textChunk.slice(prevNl + 1, endIdx);
+          endIdx = prevNl === -1 ? 0 : prevNl;
+
+          const trimmed = rawLine.replace(/\r$/, '').trim();
+          if (!trimmed) continue;
+
+          let obj;
+          try {
+            obj = JSON.parse(trimmed);
+          } catch {
+            windowErrors.push(`Audit log (${segName}): rilevata riga JSON corrotta in coda.`);
+            if (!windowBrokenAt) {
+              windowBrokenAt = { file: segName, reason: 'JSON_CORROTTO' };
+            }
+            newerAdjacentRecord = null;
+            continue;
+          }
+
+          if (!newestScannedRecord) {
+            newestScannedRecord = obj;
+          }
+
+          if (verifyChain === 'window') {
+            const isHashed = typeof obj.hash === 'string' && Number.isInteger(obj.seq);
+            if (isHashed) {
+              const computed = computeAuditRecordHash(obj);
+              if (computed !== obj.hash) {
+                windowErrors.push(
+                  `Manomissione rilevata in ${segName} (seq ${obj.seq}): hash SHA-256 non corrisponde al contenuto.`
+                );
+                if (!windowBrokenAt) {
+                  windowBrokenAt = { file: segName, seq: obj.seq, reason: 'HASH_NON_VALIDO' };
+                }
+              }
+              if (newerAdjacentRecord && typeof newerAdjacentRecord.hash === 'string') {
+                if (
+                  newerAdjacentRecord.seq !== obj.seq + 1 ||
+                  newerAdjacentRecord.prevHash !== obj.hash
+                ) {
+                  windowErrors.push(
+                    `Catena audit interrotta tra seq ${obj.seq} e seq ${newerAdjacentRecord.seq} in ${segName}.`
+                  );
+                  if (!windowBrokenAt) {
+                    windowBrokenAt = {
+                      file: segName,
+                      seq: newerAdjacentRecord.seq,
+                      reason: ' PREV_HASH_O_SEQ_SPEZZATO'.trim(),
+                    };
+                  }
+                }
+              }
+            }
+            newerAdjacentRecord = obj;
+          }
+
+          if (registro && obj.registro !== registro) continue;
+          parsed.push(obj);
+        }
       }
+    } finally {
+      if (fh) await fh.close();
     }
   }
 
-  if (verifyChain) {
+  if (verifyChain === true) {
     const chain = await verifyAuditChain(dataDir);
     parsed.integrity = {
       ok: chain.ok,
@@ -642,6 +1070,34 @@ export async function readAuditEvents(
     };
     if (strict && !chain.ok) {
       throw new Error(chain.errors[0] || 'Catena audit non valida.');
+    }
+  } else if (verifyChain) {
+    const head = readAuditHeadSync(dataDir);
+    if (head) {
+      if (!newestScannedRecord || !Number.isInteger(newestScannedRecord.seq)) {
+        windowTruncated = true;
+        windowErrors.push(
+          `Audit log troncato o privo di catena rispetto a data/audit.head (atteso seq ${head.seq}).`
+        );
+      } else if (newestScannedRecord.seq < head.seq) {
+        windowTruncated = true;
+        windowErrors.push(
+          `Audit log troncato: ultimo seq presente ${newestScannedRecord.seq}, ma data/audit.head registra seq ${head.seq}.`
+        );
+      } else if (newestScannedRecord.seq === head.seq && newestScannedRecord.hash !== head.hash) {
+        windowErrors.push(
+          `Incoerenza coda audit vs data/audit.head su seq ${head.seq}: hash finale non coincide.`
+        );
+      }
+    }
+    parsed.integrity = {
+      ok: windowErrors.length === 0,
+      truncated: windowTruncated,
+      brokenAt: windowBrokenAt,
+      errors: windowErrors,
+    };
+    if (strict && !parsed.integrity.ok) {
+      throw new Error(windowErrors[0] || 'Catena audit non valida.');
     }
   }
 

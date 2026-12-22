@@ -389,6 +389,51 @@ function recomputeLocalQuadratura() {
   return appState.quadratura;
 }
 
+// B3: Applica in locale i delta di riga restituiti dalle API di mutazione senza riscaricare l'intero array (50.000+ righe)
+function applyLocalRowUpsert(type, row, targetIndex = null) {
+  if (!appState || !row) return;
+  const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+  if (!Array.isArray(appState[listKey])) appState[listKey] = [];
+  const arr = appState[listKey];
+  const existingIdx = arr.findIndex((r) => r.id === row.id);
+  if (existingIdx !== -1) {
+    Object.assign(arr[existingIdx], row);
+  } else if (Number.isInteger(targetIndex) && targetIndex >= 0 && targetIndex <= arr.length) {
+    arr.splice(targetIndex, 0, row);
+  } else {
+    arr.push(row);
+  }
+  if (row.specie && Array.isArray(appState.specie) && !appState.specie.includes(row.specie)) {
+    appState.specie.push(row.specie);
+  }
+  if (type === 'csm' && row.destinatario && Array.isArray(appState.destinatari) && !appState.destinatari.includes(row.destinatario)) {
+    appState.destinatari.push(row.destinatario);
+  }
+}
+
+function applyLocalRowDelete(type, deletedId, deletedIndex = null) {
+  if (!appState) return;
+  const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+  const arr = appState[listKey];
+  if (!Array.isArray(arr)) return;
+  const idx =
+    Number.isInteger(deletedIndex) && arr[deletedIndex]?.id === deletedId
+      ? deletedIndex
+      : arr.findIndex((r) => r.id === deletedId);
+  if (idx !== -1) {
+    arr.splice(idx, 1);
+  }
+}
+
+function applyLocalPrintConfirm(type, markedRows = []) {
+  if (!appState || !Array.isArray(markedRows)) return;
+  for (const item of markedRows) {
+    if (item?.row) {
+      applyLocalRowUpsert(type, item.row, item.rowIndex);
+    }
+  }
+}
+
 function renderSystemAlert() {
   const unauthBanner = document.getElementById('unauthenticatedBanner');
   if (unauthBanner) {
@@ -2147,10 +2192,9 @@ async function executeDeleteOrReplaceRow(type, row, { isReplace = false, forcedA
   }
 
   unlockedPrintedRows.delete(row.id);
-  if (type === 'cdm') appState.cdmRows = out.rows;
-  else appState.csmRows = out.rows;
+  applyLocalRowDelete(type, out.deletedRow?.id || row.id, out.deletedIndex);
   if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
-  if (out.quadratura) appState.quadratura = out.quadratura;
+  recomputeLocalQuadratura();
 
   refreshDatalists();
   renderAll();
@@ -2897,8 +2941,8 @@ function renderVenditeCdmModalContent({ preserveForm = false } = {}) {
           showToast(`⚠️ ${out.error || 'Impossibile rimuovere lo scarico'}`);
           return;
         }
-        appState.cdmRows = out.rows;
-        if (out.quadratura) appState.quadratura = out.quadratura;
+        applyLocalRowUpsert('cdm', out.row, out.rowIndex);
+        recomputeLocalQuadratura();
         renderAll();
         renderVenditeCdmModalContent();
         schedulePreviewUpdate(true);
@@ -2981,8 +3025,9 @@ async function submitNewRowRequest(type, payload) {
   }
 
   pendingReplacementContext = null;
-  const stateRes = await fetch('/api/state');
-  appState = await stateRes.json();
+  applyLocalRowUpsert(type, out.row, out.rowIndex);
+  if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
+  recomputeLocalQuadratura();
 
   refreshDatalists();
   renderAll();
@@ -3225,8 +3270,7 @@ function bindGlobalEvents() {
     const out = await res.json();
     if (res.ok && out.ok) {
       currentIncPlan.targetRowIds.forEach((rid) => unlockedPrintedRows.delete(rid));
-      if (t === 'cdm') appState.cdmRows = out.rows;
-      else appState.csmRows = out.rows;
+      applyLocalPrintConfirm(t, out.markedRows);
       document.getElementById('modalIncrementalPrint').classList.add('hidden');
       renderAll();
       showToast(`✓ ${out.markedCount} righe confermate come STAMPATE SU REGISTRO UFFICIALE (modifiche bloccate)!`);
@@ -3407,7 +3451,7 @@ function bindGlobalEvents() {
           }
           pendingRowDraftEdits.delete(rowId);
           Object.assign(row, out.row);
-          if (out.quadratura) appState.quadratura = out.quadratura;
+          recomputeLocalQuadratura();
           setSaveStatus('✓ Salvato e tracciato', '#86efac');
           renderKpis(type);
           schedulePreviewUpdate(false);
@@ -3458,8 +3502,7 @@ function bindGlobalEvents() {
       const out = await res.json();
       if (res.ok && out.ok) {
         unlockedPrintedRows.delete(row.id);
-        if (type === 'cdm') appState.cdmRows = out.rows;
-        else appState.csmRows = out.rows;
+        applyLocalPrintConfirm(type, out.markedRows);
         renderAll();
         showToast(`🔒 Riga "${row.partita}" marcata come stampata su Registro Ufficiale!`);
       } else {
@@ -3564,9 +3607,10 @@ function bindGlobalEvents() {
           showToast(`⚠️ ${out.error || 'Impossibile trasferire la partita'}`);
           return;
         }
-        if (out.cdmRows) appState.cdmRows = out.cdmRows;
-        appState.csmRows = out.csmRows;
-        if (out.quadratura) appState.quadratura = out.quadratura;
+        if (out.cdmRow) applyLocalRowUpsert('cdm', out.cdmRow, out.cdmRowIndex);
+        if (out.csmRow) applyLocalRowUpsert('csm', out.csmRow, out.csmRowIndex);
+        if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
+        recomputeLocalQuadratura();
         refreshDatalists();
         renderAll();
         schedulePreviewUpdate(true);
@@ -3626,9 +3670,12 @@ function bindGlobalEvents() {
       return;
     }
 
-    if (type === 'cdm') appState.cdmRows = out.rows;
-    else appState.csmRows = out.rows;
-    if (out.quadratura) appState.quadratura = out.quadratura;
+    applyLocalRowUpsert(type, out.row, out.rowIndex);
+    if (out.rettificaRow) {
+      applyLocalRowUpsert(type, out.rettificaRow, out.rettificaIndex);
+    }
+    if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
+    recomputeLocalQuadratura();
 
     closeStornoModal();
     refreshDatalists();
@@ -3825,9 +3872,10 @@ function bindGlobalEvents() {
         return;
       }
 
-      appState.cdmRows = out.rows;
-      if (out.quadratura) appState.quadratura = out.quadratura;
-      await reloadFullState();
+      applyLocalRowUpsert('cdm', out.row, out.rowIndex);
+      recomputeLocalQuadratura();
+      refreshDatalists();
+      renderAll();
       renderVenditeCdmModalContent();
       schedulePreviewUpdate(true);
       showToast(

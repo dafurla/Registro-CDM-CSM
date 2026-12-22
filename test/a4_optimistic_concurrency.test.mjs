@@ -152,7 +152,7 @@ test('A4 Versione obbligatoria (428 VERSIONE_RICHIESTA), supporto If-Match, conf
       });
       assert.equal(tr1.status, 201);
       const tr1Out = await tr1.json();
-      const cdmAfterTr1 = tr1Out.cdmRows.find((r) => r.id === created.id);
+      const cdmAfterTr1 = tr1Out.cdmRow;
       assert.equal(cdmAfterTr1.rowVersion, 5);
 
       // Secondo trasferimento parziale (alCsmNum è già "IT 41"): deve comunque incrementare rowVersion da 5 a 6!
@@ -163,7 +163,7 @@ test('A4 Versione obbligatoria (428 VERSIONE_RICHIESTA), supporto If-Match, conf
       });
       assert.equal(tr2.status, 201);
       const tr2Out = await tr2.json();
-      const cdmAfterTr2 = tr2Out.cdmRows.find((r) => r.id === created.id);
+      const cdmAfterTr2 = tr2Out.cdmRow;
       assert.equal(cdmAfterTr2.rowVersion, 6);
 
       // 7) Due PUT concorrenti con la stessa expectedVersion = 6 -> uno solo riesce (200), l'altro 409 CONFLITTO_VERSIONE

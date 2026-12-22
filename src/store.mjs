@@ -536,7 +536,8 @@ async function ensureDailyRotatingBackup(dataDir, fallbackData, now = new Date()
         const raw = await fs.promises.readFile(dbFile, 'utf8');
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          snapshotContent = raw.endsWith('\n') ? raw : `${raw}\n`;
+          // I backup in data/backup/ mantengono la formattazione leggibile indentata anche se archivio_clam.json operativo è compatto (B3)
+          snapshotContent = JSON.stringify(parsed, null, 2) + '\n';
         }
       } catch {
         snapshotContent = null;
@@ -1323,13 +1324,16 @@ export function saveStore(data, dataDir = DEFAULT_DATA_DIR, options = {}) {
     maxIntradayBackups = MAX_INTRADAY_BACKUPS,
     maxPreBackups = MAX_PRE_BACKUPS,
     onDailySnapshotCreated = null,
+    pretty = false,
   } = options;
   return withStoreLock(dataDir, async () => {
     const dbFile = path.join(dataDir, 'archivio_clam.json');
     await fs.promises.mkdir(dataDir, { recursive: true });
     const { createdNewDaily } = await ensureDailyRotatingBackup(dataDir, data, now, maxBackups);
     data.updatedAt = now.toISOString();
-    const serialized = JSON.stringify(data, null, 2) + '\n';
+    // B3: serializzazione compatta (singola riga) per l'archivio operativo ad alte prestazioni (50.000+ righe);
+    // backup giornalieri, intraday ed export mantengono la formattazione indentata leggibile.
+    const serialized = (pretty ? JSON.stringify(data, null, 2) : JSON.stringify(data)) + '\n';
     await atomicWriteText(dbFile, serialized);
     await ensureIntradayRotatingBackup(dataDir, data, now, {
       intervalMinutes: intradayIntervalMinutes,

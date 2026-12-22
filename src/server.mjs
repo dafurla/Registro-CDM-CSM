@@ -42,6 +42,7 @@ import {
   appendAuditEventSync,
   waitForAuditIdle,
   readAuditEvents,
+  queryAuditEventsForPartitaHistory,
   ensureAuditChainSealedSync,
   verifyAuditChain,
   sha256Hex,
@@ -1860,6 +1861,20 @@ export function createAppServer({
     });
   };
 
+  // B3: Riepilogo leggero di quadratura per risposte di mutazione (evita la serializzazione di 50.000+ voci su ogni POST/PUT/DELETE)
+  const buildQuadraturaMutationSummary = (targetPartita = '') => {
+    const quad = getQuadraturaSnapshot();
+    const clean = String(targetPartita ?? '').trim();
+    const norm = clean && clean !== '-' && clean !== '—' ? clean.toLowerCase() : '';
+    const affectedPartita = norm
+      ? quad.partite.find((p) => String(p.partita || '').trim().toLowerCase() === norm) || null
+      : null;
+    return {
+      riepilogo: quad.riepilogo,
+      affectedPartita,
+    };
+  };
+
   const ensureWritableOr409 = (res) => {
     if (readOnlyCorrupt) {
       sendJson(res, 409, {
@@ -3430,13 +3445,36 @@ export function createAppServer({
         });
       }
 
-      // API: Storia completa di una partita CDM dall'audit log (3.3)
+      // API: Storia completa di una partita CDM dall'audit log (3.3 + B3 lookup indicizzato)
       if (req.method === 'GET' && pathname === '/api/partita-history') {
         const partita = (urlObj.searchParams.get('partita') || '').trim();
         if (!partita) {
           return sendJson(res, 400, { error: 'Specifica il numero di partita CDM da consultare.' });
         }
-        const auditEvents = await readAuditEvents(dataDir, { limit: 200000 });
+        const targetNorm = partita.toLowerCase();
+        const cdmMatches = (state.cdmRows || []).filter(
+          (r) => String(r?.partita || '').trim().toLowerCase() === targetNorm
+        );
+        const cdmIdSet = new Set(cdmMatches.map((r) => r.id));
+        for (const r of state.cdmRows || []) {
+          if (r.rettificaDi && cdmIdSet.has(r.rettificaDi)) cdmIdSet.add(r.id);
+          if (r.sostituitaDa && cdmIdSet.has(r.id)) cdmIdSet.add(r.sostituitaDa);
+        }
+        const linkedPartite = new Set([partita]);
+        for (const r of state.cdmRows || []) {
+          if (cdmIdSet.has(r.id) && r.partita) linkedPartite.add(r.partita);
+        }
+        const linkedLower = new Set(Array.from(linkedPartite).map((p) => String(p).trim().toLowerCase()));
+        const csmMatches = (state.csmRows || []).filter((r) =>
+          linkedLower.has(String(r?.partitaCdm || '').trim().toLowerCase())
+        );
+        for (const c of csmMatches) {
+          if (c.partita) linkedPartite.add(c.partita);
+        }
+        const auditEvents = await queryAuditEventsForPartitaHistory(dataDir, {
+          partitaNames: Array.from(linkedPartite),
+          rowIds: [...Array.from(cdmIdSet), ...csmMatches.map((r) => r.id)],
+        });
         const history = buildPartitaHistory(partita, {
           cdmRows: state.cdmRows,
           csmRows: state.csmRows,
@@ -3934,8 +3972,54 @@ export function createAppServer({
         });
       }
 
-      // API: Aggiungi nuova riga a CDM o CSM
+      // API: Caricamento completo o paginato delle righe di un registro per sincronizzazione (B3)
+      //      + Aggiungi nuova riga a CDM o CSM
       const addMatch = /^\/api\/rows\/(cdm|csm)$/.exec(pathname);
+      if (addMatch && req.method === 'GET') {
+        const type = addMatch[1];
+        const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+        const volumeId = (urlObj.searchParams.get('volumeId') || '').trim();
+        const rawOffset = urlObj.searchParams.get('offset');
+        const rawLimit = urlObj.searchParams.get('limit');
+
+        let offset = 0;
+        if (rawOffset !== null && rawOffset !== '') {
+          const parsedOff = Number(rawOffset);
+          if (!Number.isInteger(parsedOff) || parsedOff < 0) {
+            return sendJson(res, 400, { ok: false, error: 'Parametro offset non valido (atteso intero >= 0).' });
+          }
+          offset = parsedOff;
+        }
+
+        const sourceRows =
+          volumeId && volumeId !== 'all'
+            ? (state[listKey] || []).filter((r) => !r.volumeId || r.volumeId === volumeId)
+            : state[listKey] || [];
+        const totalRows = sourceRows.length;
+
+        let limit = totalRows;
+        if (rawLimit !== null && rawLimit !== '' && rawLimit !== 'all') {
+          const parsedLim = Number(rawLimit);
+          if (!Number.isInteger(parsedLim) || parsedLim < 1 || parsedLim > 10000) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: 'Parametro limit non valido (atteso intero tra 1 e 10000 oppure "all").',
+            });
+          }
+          limit = parsedLim;
+        }
+
+        const rowsSlice = sourceRows.slice(offset, offset + limit);
+        return sendJson(res, 200, {
+          ok: true,
+          type,
+          offset,
+          limit,
+          totalRows,
+          hasMore: offset + rowsSlice.length < totalRows,
+          rows: rowsSlice,
+        });
+      }
       if (addMatch && req.method === 'POST') {
         if (!ensureWritableOr409(res)) return;
         const type = addMatch[1];
@@ -4337,17 +4421,23 @@ export function createAppServer({
           });
 
           return {
-            respond: ({ state: committedState, appConfig: committedCfg }) =>
-              sendJson(res, 201, {
+            respond: ({ state: committedState, appConfig: committedCfg }) => {
+              const rowIndex = committedState[listKey].findIndex((r) => r.id === newRow.id);
+              return sendJson(res, 201, {
                 ok: true,
                 row: newRow,
+                rowVersion: newRow.rowVersion,
+                rowIndex,
+                totalRows: committedState[listKey].length,
                 queuedToExistingLotto,
-                rows: committedState[listKey],
                 volumesSummary: buildVolumesSummary(committedState, committedCfg),
                 warnings: valRes.warnings,
                 cellPreviews: valRes.cellPreviews,
-                quadratura: getQuadraturaSnapshot(),
-              }),
+                quadraturaSummary: buildQuadraturaMutationSummary(
+                  type === 'cdm' ? newRow.partita : newRow.partitaCdm
+                ),
+              });
+            },
           };
         });
       }
@@ -4519,15 +4609,28 @@ export function createAppServer({
           }
 
           return {
-            respond: ({ state: committedState, appConfig: committedCfg }) =>
-              sendJson(res, 200, {
+            respond: ({ state: committedState, appConfig: committedCfg }) => {
+              const rowIndex = committedState[listKey].findIndex((r) => r.id === existing.id);
+              const rettificaIndex = rettificaRow
+                ? committedState[listKey].findIndex((r) => r.id === rettificaRow.id)
+                : null;
+              return sendJson(res, 200, {
                 ok: true,
                 row: existing,
+                rowVersion: existing.rowVersion,
+                rowIndex,
                 rettificaRow,
-                rows: committedState[listKey],
+                rettificaRowVersion: rettificaRow ? rettificaRow.rowVersion : null,
+                rettificaIndex,
+                totalRows: committedState[listKey].length,
                 volumesSummary: buildVolumesSummary(committedState, committedCfg),
-                quadratura: getQuadraturaSnapshot(),
-              }),
+                quadraturaSummary: buildQuadraturaMutationSummary(
+                  type === 'cdm'
+                    ? rettificaRow?.partita || existing.partita
+                    : rettificaRow?.partitaCdm || existing.partitaCdm
+                ),
+              });
+            },
           };
         });
       }
@@ -4638,11 +4741,14 @@ export function createAppServer({
                 sendJson(res, 200, {
                   ok: true,
                   deletedRow: prima,
+                  rowVersion: prima.rowVersion || 1,
                   deletedIndex: idx,
                   prevRowId,
-                  rows: committedState[listKey],
+                  totalRows: committedState[listKey].length,
                   volumesSummary: buildVolumesSummary(committedState, committedCfg),
-                  quadratura: getQuadraturaSnapshot(),
+                  quadraturaSummary: buildQuadraturaMutationSummary(
+                    type === 'cdm' ? prima.partita : prima.partitaCdm
+                  ),
                 }),
             };
           });
@@ -4879,10 +4985,14 @@ export function createAppServer({
                 sendJson(res, 200, {
                   ok: true,
                   row: updated,
-                  rows: committedState[listKey],
+                  rowVersion: updated.rowVersion,
+                  rowIndex: idx,
+                  totalRows: committedState[listKey].length,
                   warnings: valRes.warnings,
                   cellPreviews: valRes.cellPreviews,
-                  quadratura: getQuadraturaSnapshot(),
+                  quadraturaSummary: buildQuadraturaMutationSummary(
+                    type === 'cdm' ? updated.partita : updated.partitaCdm || prima.partitaCdm
+                  ),
                 }),
             };
           });
@@ -5093,8 +5203,10 @@ export function createAppServer({
                 ok: true,
                 sale: newSale,
                 row: cdmRow,
-                rows: committedState.cdmRows,
-                quadratura: getQuadraturaSnapshot(),
+                rowVersion: cdmRow.rowVersion,
+                rowIndex: committedState.cdmRows.findIndex((r) => r.id === cdmRow.id),
+                totalRows: committedState.cdmRows.length,
+                quadraturaSummary: buildQuadraturaMutationSummary(cdmRow.partita),
               }),
           };
         });
@@ -5185,8 +5297,10 @@ export function createAppServer({
                 ok: true,
                 removedSale,
                 row: cdmRow,
-                rows: committedState.cdmRows,
-                quadratura: getQuadraturaSnapshot(),
+                rowVersion: cdmRow.rowVersion,
+                rowIndex: committedState.cdmRows.findIndex((r) => r.id === cdmRow.id),
+                totalRows: committedState.cdmRows.length,
+                quadraturaSummary: buildQuadraturaMutationSummary(cdmRow.partita),
               }),
           };
         });
@@ -5393,15 +5507,20 @@ export function createAppServer({
           });
 
           return {
-            respond: ({ state: committedState }) =>
+            respond: ({ state: committedState, appConfig: committedCfg }) =>
               sendJson(res, 201, {
                 ok: true,
                 csmRow,
+                rowVersion: csmRow.rowVersion,
+                csmRowIndex: committedState.csmRows.findIndex((r) => r.id === csmRow.id),
                 cdmRow,
-                cdmRows: committedState.cdmRows,
-                csmRows: committedState.csmRows,
+                cdmRowVersion: cdmRow.rowVersion,
+                cdmRowIndex: committedState.cdmRows.findIndex((r) => r.id === cdmRow.id),
+                totalCdmRows: committedState.cdmRows.length,
+                totalCsmRows: committedState.csmRows.length,
+                volumesSummary: buildVolumesSummary(committedState, committedCfg),
                 warnings: valRes.warnings,
-                quadratura: getQuadraturaSnapshot(),
+                quadraturaSummary: buildQuadraturaMutationSummary(cdmRow.partita),
               }),
           };
         });
@@ -5547,13 +5666,25 @@ export function createAppServer({
               sendJson(res, 200, {
                 ok: true,
                 markedCount: markedRows.length,
-                markedRows: markedRows.map(({ id: mId, partita: mPart, pagina: mPag, rigaFoglio: mRig }) => ({
-                  id: mId,
-                  partita: mPart,
-                  pagina: mPag,
-                  rigaFoglio: mRig,
-                })),
-                rows: committedState[listKey],
+                markedRows: markedRows.map(
+                  ({
+                    id: mId,
+                    partita: mPart,
+                    pagina: mPag,
+                    rigaFoglio: mRig,
+                    rowVersion: mVer,
+                    dopo: mRow,
+                  }) => ({
+                    id: mId,
+                    partita: mPart,
+                    pagina: mPag,
+                    rigaFoglio: mRig,
+                    rowVersion: mVer,
+                    rowIndex: committedState[listKey].findIndex((r) => r.id === mId),
+                    row: mRow,
+                  })
+                ),
+                totalRows: committedState[listKey].length,
               }),
           };
         });

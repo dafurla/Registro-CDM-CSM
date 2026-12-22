@@ -56,7 +56,7 @@ test('A5 Rimozione password hardcoded, data/forzatura.json scrypt, motivo >= 15 
         body: JSON.stringify({ operatore: 'Mario Rossi', rowIds: [created.id] }),
       });
       assert.equal(confRes.status, 200);
-      const printedRow = (await confRes.json()).rows.find((r) => r.id === created.id);
+      const printedRow = (await confRes.json()).markedRows.find((r) => r.id === created.id).row;
 
       // 1) Senza data/forzatura.json configurato: credenziale legacy rifiutata (403) e forzatura DISABILITATA
       const legacyVal = ['CL', 'AM'].join('');
@@ -329,7 +329,7 @@ test('A5Autenticazione attiva: riautenticazione utente corrente, controllo ruolo
           body: JSON.stringify({ rowIds: [created.id] }),
         })
       ).json();
-      const printed = confOut.rows.find((r) => r.id === created.id);
+      const printed = confOut.markedRows.find((r) => r.id === created.id).row;
 
       // 1) Utente operatore_cdm (non admin) anche con la propria password corretta -> 403 RUOLO_NON_AUTORIZZATO_FORZATURA
       const opForz = await fetch(`${base}/api/rows/cdm/${printed.id}`, {

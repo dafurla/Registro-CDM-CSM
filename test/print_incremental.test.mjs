@@ -90,7 +90,7 @@ test('2.1 Stampa incrementale: offset di riga esatto su prestampato A3, conferma
       );
 
       // 4) Richiedi ristampa della riga già stampata r2 -> registrata in audit + URL valido
-      const r2Printed = conf1Body.rows.find((r) => r.id === 'r2');
+      const r2Printed = conf1Body.markedRows.find((r) => r.id === 'r2').row;
       const repRes = await fetch(`http://127.0.0.1:${port}/api/print/reprint/cdm`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
