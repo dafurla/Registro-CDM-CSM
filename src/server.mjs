@@ -27,6 +27,7 @@ import {
   normalizeStoreShape,
   syncCatalogsAndFlatArrays,
   formatDestinatarioDisplay,
+  formatLocalDateYmd,
   atomicWriteText,
   atomicWriteTextSync,
   rotatePreOperationBackups,
@@ -1377,8 +1378,10 @@ export function createAppServer({
   authClockFn = () => Date.now(),
   loginAuditThrottleMs = 30_000,
   staticStreamFactory = (filePath) => fs.createReadStream(filePath),
+  nowFn = () => new Date(),
 } = {}) {
   let shuttingDownApp = false;
+  const currentLocalTodayYmd = () => formatLocalDateYmd(nowFn());
   let appConfig = loadConfigSync(dataDir);
   let users = loadUsersSync(dataDir);
   let apiTokens = loadApiTokensSync(dataDir);
@@ -1822,7 +1825,10 @@ export function createAppServer({
       customSoglia !== undefined
         ? Number(customSoglia)
         : (state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5);
-    return computeQuadratura(state.cdmRows, state.csmRows, { sogliaGiorni: soglia });
+    return computeQuadratura(state.cdmRows, state.csmRows, {
+      sogliaGiorni: soglia,
+      todayYmd: currentLocalTodayYmd(),
+    });
   };
 
   const ensureWritableOr409 = (res) => {
@@ -3383,6 +3389,7 @@ export function createAppServer({
         const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
         const report = computeQuadratura(filteredCdm, filteredCsm, {
           sogliaGiorni: sogliaParam ?? state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5,
+          todayYmd: currentLocalTodayYmd(),
         });
         return sendJson(res, 200, {
           ok: true,
@@ -3959,13 +3966,14 @@ export function createAppServer({
             candidatePayload.partita = suggestNextPartitaForYear(
               type,
               draftState[listKey],
-              candidatePayload.data
+              candidatePayload.data || currentLocalTodayYmd()
             );
           }
 
           const valRes = validateAndNormalizeRow(type, candidatePayload, draftState[listKey], {
             consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
             confirmedAmbiguous: payload._confirmedAmbiguous || {},
+            todayYmd: currentLocalTodayYmd(),
           });
 
           if (!valRes.ok) {
@@ -3996,6 +4004,7 @@ export function createAppServer({
                 defaultDate: valRes.normalized.data,
                 consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
                 confirmedAmbiguousQuantita: payload._confirmedAmbiguous?._venditaQuantita,
+                todayYmd: currentLocalTodayYmd(),
               }
             );
             if (!saleVal.ok) {
@@ -4679,6 +4688,7 @@ export function createAppServer({
               excludeRowId: id,
               consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
               confirmedAmbiguous: payload._confirmedAmbiguous || {},
+              todayYmd: currentLocalTodayYmd(),
             });
 
             if (!valRes.ok) {
@@ -4928,9 +4938,10 @@ export function createAppServer({
           }
 
           const saleVal = validateVenditaDirettaPayload(payload, {
-            defaultDate: cdmRow.data,
+            defaultDate: cdmRow.data || currentLocalTodayYmd(),
             consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
             confirmedAmbiguousQuantita: payload._confirmedAmbiguousQuantita,
+            todayYmd: currentLocalTodayYmd(),
           });
           if (!saleVal.ok) {
             return abort(
@@ -5193,7 +5204,10 @@ export function createAppServer({
           }
 
           const sogliaSnap = draftState.settings?.quadratura?.sogliaGiorniGiacenza ?? 5;
-          const quad = computeQuadratura(draftState.cdmRows, draftState.csmRows, { sogliaGiorni: sogliaSnap });
+          const quad = computeQuadratura(draftState.cdmRows, draftState.csmRows, {
+            sogliaGiorni: sogliaSnap,
+            todayYmd: currentLocalTodayYmd(),
+          });
           const cdmQuad = quad.giacenzaByCdmId[cdmId];
           const dispGrams = cdmQuad ? cdmQuad.giacenzaGrams : (cdmRow.quantitaUscitaGrams || 0);
 
@@ -5214,7 +5228,7 @@ export function createAppServer({
             );
           }
 
-          const targetDate = payload.data || cdmRow.data || new Date().toISOString().slice(0, 10);
+          const targetDate = payload.data || cdmRow.data || currentLocalTodayYmd();
           const suggestedPartita =
             payload.partita || suggestNextPartitaForYear('csm', draftState.csmRows, targetDate);
           const qtyStr =
@@ -5242,6 +5256,7 @@ export function createAppServer({
 
           const valRes = validateAndNormalizeRow('csm', rawCsm, draftState.csmRows, {
             consentiDateFuture: Boolean(draftState.settings?.general?.consentiDateFuture),
+            todayYmd: currentLocalTodayYmd(),
           });
           if (!valRes.ok) {
             return abort(
@@ -5600,7 +5615,7 @@ export function createAppServer({
         });
         const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
         const pdfBuf = generateStatsPdf(stats, filterLabel);
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = currentLocalTodayYmd();
         res.writeHead(200, {
           'Content-Type': 'application/pdf',
           'Content-Length': pdfBuf.length,
@@ -5617,10 +5632,11 @@ export function createAppServer({
         const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
         const report = computeQuadratura(filteredCdm, filteredCsm, {
           sogliaGiorni: sogliaParam ?? state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5,
+          todayYmd: currentLocalTodayYmd(),
         });
         const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
         const pdfBuf = generateQuadraturaPdf(report, filterLabel);
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = currentLocalTodayYmd();
         res.writeHead(200, {
           'Content-Type': 'application/pdf',
           'Content-Length': pdfBuf.length,
@@ -5749,7 +5765,7 @@ export function createAppServer({
 
         const pdfBuf = generateRegisterPdf({ type, rows: rowsToRender, options: opts });
         const download = urlObj.searchParams.get('download') === '1';
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = currentLocalTodayYmd();
         const filename = `Registro_${type.toUpperCase()}_CLAM_${dateTag}.pdf`;
 
         res.writeHead(200, {
@@ -5772,7 +5788,7 @@ export function createAppServer({
         });
         const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
         const csv = buildStatsCsv(stats, filterLabel);
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = currentLocalTodayYmd();
         res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="Riepiloghi_Statistiche_CLAM_${dateTag}.csv"`,
@@ -5787,10 +5803,11 @@ export function createAppServer({
         const filteredCsm = filterRegisterRows(state.csmRows, urlObj.searchParams);
         const report = computeQuadratura(filteredCdm, filteredCsm, {
           sogliaGiorni: sogliaParam ?? state.settings?.quadratura?.sogliaGiorniGiacenza ?? 5,
+          todayYmd: currentLocalTodayYmd(),
         });
         const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
         const csv = buildQuadraturaCsv(report, filterLabel);
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = currentLocalTodayYmd();
         res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="Quadratura_Partite_CLAM_${dateTag}.csv"`,
@@ -5806,7 +5823,7 @@ export function createAppServer({
         const rows = filterRegisterRows(state[listKey], urlObj.searchParams);
         const filterLabel = describeActiveFiltersIt(urlObj.searchParams);
         const csv = buildRegisterCsv(type, rows, filterLabel);
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = currentLocalTodayYmd();
         res.writeHead(200, {
           'Content-Type': 'text/csv; charset=utf-8',
           'Content-Disposition': `attachment; filename="Registro_${type.toUpperCase()}_CLAM_${dateTag}.csv"`,
@@ -5816,7 +5833,7 @@ export function createAppServer({
 
       // API: Export JSON archive backup
       if (req.method === 'GET' && pathname === '/api/backup') {
-        const dateTag = new Date().toISOString().slice(0, 10);
+        const dateTag = currentLocalTodayYmd();
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Disposition': `attachment; filename="Backup_Registri_CLAM_${dateTag}.json"`,
@@ -6124,6 +6141,7 @@ export async function startServer({
   authClockFn = undefined,
   loginAuditThrottleMs = undefined,
   staticStreamFactory = undefined,
+  nowFn = undefined,
 } = {}) {
   if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true });
@@ -6246,6 +6264,7 @@ export async function startServer({
       ...(authClockFn ? { authClockFn } : {}),
       ...(loginAuditThrottleMs !== undefined ? { loginAuditThrottleMs } : {}),
       ...(staticStreamFactory ? { staticStreamFactory } : {}),
+      ...(nowFn ? { nowFn } : {}),
     });
 
     if (insecureHttpLan) {
