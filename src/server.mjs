@@ -181,10 +181,20 @@ const PAGE_CONTENT_SECURITY_POLICY = [
   "frame-ancestors 'self'",
 ].join('; ');
 
+// CSP restrittiva per risposte non-HTML (JSON, PDF, CSV, errori): nessun caricamento o esecuzione attiva,
+// consentendo il solo inquadramento same-origin necessario per l'anteprima PDF nell'interfaccia (B2).
+const NON_HTML_CONTENT_SECURITY_POLICY = [
+  "default-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'self'",
+].join('; ');
+
 function applySecurityHeaders(res, isHttps = false) {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     res.setHeader(name, value);
   }
+  res.setHeader('Content-Security-Policy', NON_HTML_CONTENT_SECURITY_POLICY);
   if (isHttps) {
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   }
@@ -1807,6 +1817,25 @@ export function createAppServer({
     return { ok: true, user };
   };
 
+  const isNonAdminViewer = (req) => {
+    if (!isAuthEnabled()) return false;
+    const u = getAuthenticatedUser(req);
+    return !u || u.ruolo !== 'admin';
+  };
+
+  const sanitizeConfigForClient = (cfg, req) => {
+    if (!cfg || !isNonAdminViewer(req)) return cfg;
+    const cloned = structuredClone(cfg);
+    if (cloned.rete?.https) {
+      cloned.rete.https.certPath = cloned.rete.https.certPath ? '[Mascherato]' : '';
+      cloned.rete.https.keyPath = cloned.rete.https.keyPath ? '[Mascherato]' : '';
+    }
+    if (cloned.backup) {
+      cloned.backup.cartellaEsterna = cloned.backup.cartellaEsterna ? '[Mascherato]' : '';
+    }
+    return cloned;
+  };
+
   const buildSessionCookie = (token, maxAgeSeconds) => {
     const cookieName = isHttps ? HTTPS_SESSION_COOKIE_NAME : HTTP_SESSION_COOKIE_NAME;
     const parts = [
@@ -2163,8 +2192,11 @@ export function createAppServer({
         return sendJson(res, 415, { ok: false, error: contentTypeErr });
       }
 
-      // Healthcheck per avvio .bat e monitoraggio locale
+      // Healthcheck per avvio .bat e monitoraggio locale (B2: niente porta/host con autenticazione attiva)
       if (req.method === 'GET' && pathname === '/health') {
+        if (isAuthEnabled()) {
+          return sendJson(res, 200, { ok: true });
+        }
         return sendJson(res, 200, { ok: true, status: 'ok', port: activePort, host: activeHost });
       }
 
@@ -2922,10 +2954,10 @@ export function createAppServer({
         );
       };
 
-      // --- API CONFIGURAZIONE AZIENDA E FRONTESPIZIO (3.1) ---
+      // --- API CONFIGURAZIONE AZIENDA E FRONTESPIZIO (3.1 + B2 maschera percorsi ai non-admin) ---
       if (pathname === '/api/config') {
         if (req.method === 'GET') {
-          return sendJson(res, 200, { ok: true, config: appConfig });
+          return sendJson(res, 200, { ok: true, config: sanitizeConfigForClient(appConfig, req) });
         }
         if (req.method === 'PUT') {
           if (!requireAccess(req, res, 'admin').ok) return;
@@ -3364,7 +3396,7 @@ export function createAppServer({
         return sendJson(res, 200, {
           ...state,
           demoMode: Boolean(state?.demoMode || isDemoModeRequested({ demo })),
-          config: appConfig,
+          config: sanitizeConfigForClient(appConfig, req),
           volumesSummary: buildVolumesSummary(state, appConfig),
           currentUser: sanitizeUser(getAuthenticatedUser(req)),
           authEnabled: isAuthEnabled(),
@@ -3427,7 +3459,7 @@ export function createAppServer({
         return sendJson(res, 200, { ok: true, stats, svg, filterLabel });
       }
 
-      // API: Stato del sistema, Verifica integrità ed elenco/anteprima Backup (3.7)
+      // API: Stato del sistema, Verifica integrità ed elenco/anteprima Backup (3.7 + B2 maschera dataDir ai non-admin)
       if (req.method === 'GET' && pathname === '/api/system/status') {
         const status = await getSystemStatusInfo({
           dataDir,
@@ -3439,6 +3471,12 @@ export function createAppServer({
         });
         status.lanEnabled = Boolean(appConfig.rete?.abilitaLan);
         status.authEnabled = isAuthEnabled();
+        if (isNonAdminViewer(req)) {
+          status.dataDir = '[Mascherato]';
+          if (status.externalBackupDir) {
+            status.externalBackupDir = '[Mascherato]';
+          }
+        }
         return sendJson(res, 200, { ok: true, status });
       }
 
@@ -5831,19 +5869,40 @@ export function createAppServer({
         return res.end(csv, 'utf8');
       }
 
-      // API: Export JSON archive backup
+      // API: Export JSON archive backup (B2: solo admin + evento audit ESPORTAZIONE_BACKUP)
       if (req.method === 'GET' && pathname === '/api/backup') {
+        if (!requireAccess(req, res, 'admin').ok) return;
         const dateTag = currentLocalTodayYmd();
+        const exportFileName = `Backup_Registri_CLAM_${dateTag}.json`;
+        const operatore = resolveOperatore(req, {}, urlObj);
+        const payloadJson = await withStoreLock(dataDir, async () => {
+          const serialized = JSON.stringify(state, null, 2);
+          await recordAuditEvents([
+            {
+              utente: operatore,
+              registro: 'SISTEMA',
+              azione: 'ESPORTAZIONE_BACKUP',
+              idRiga: exportFileName,
+              dopo: {
+                fileName: exportFileName,
+                cdmRows: (state.cdmRows || []).length,
+                csmRows: (state.csmRows || []).length,
+              },
+            },
+          ]);
+          return serialized;
+        });
         res.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
-          'Content-Disposition': `attachment; filename="Backup_Registri_CLAM_${dateTag}.json"`,
+          'Content-Disposition': `attachment; filename="${exportFileName}"`,
         });
-        return res.end(JSON.stringify(state, null, 2), 'utf8');
+        return res.end(payloadJson, 'utf8');
       }
 
-      // Serve original untouched template PDFs if user wants to inspect them
+      // Serve original untouched template PDFs if user wants to inspect them (B2: requireAccess read con auth attiva)
       const origMatch = /^\/modelli\/(cdm|csm)\.pdf$/.exec(pathname);
       if (origMatch && req.method === 'GET') {
+        if (!requireAccess(req, res, 'read').ok) return;
         const file = path.resolve(
           __dirname,
           '..',
