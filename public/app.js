@@ -1945,7 +1945,10 @@ async function refreshPdfTruncationWarnings(type) {
       banner.textContent = '';
     } else {
       banner.classList.remove('hidden');
-      const truncWarns = warns.filter((w) => w.tipo !== 'FUORI_SEQUENZA');
+      const truncWarns = warns.filter(
+        (w) => w.tipo === 'CELLA_TRONCATA' || (!w.tipo && w.stampato)
+      );
+      const winAnsiWarns = warns.filter((w) => w.tipo === 'CARATTERI_NON_WINANSI');
       const seqWarns = warns.filter((w) => w.tipo === 'FUORI_SEQUENZA');
       const parts = [];
       if (truncWarns.length > 0) {
@@ -1955,6 +1958,15 @@ async function refreshPdfTruncationWarnings(type) {
           .join(', ');
         parts.push(
           `${truncWarns.length} cella/e superano le 2 righe a 7 pt e vengono troncate con "…" (${first}${truncWarns.length > 3 ? '...' : ''})`
+        );
+      }
+      if (winAnsiWarns.length > 0) {
+        const firstWin = winAnsiWarns
+          .slice(0, 3)
+          .map((w) => w.messaggio || `Partita ${w.partita} (${w.colonna})`)
+          .join(', ');
+        parts.push(
+          `${winAnsiWarns.length} cella/e contengono caratteri fuori codifica PDF WinAnsi (${firstWin}${winAnsiWarns.length > 3 ? '...' : ''})`
         );
       }
       if (seqWarns.length > 0) {
@@ -2080,9 +2092,9 @@ async function refreshIncrementalPrintModalView() {
       `⚠️ Attenzione prima della stampa: ` +
       warnOut.warnings
         .map((w) =>
-          w.tipo === 'FUORI_SEQUENZA'
-            ? w.messaggio || `Partita ${w.partita}: riga accodata fuori sequenza dopo righe già stampate`
-            : `Partita ${w.partita} (${w.colonna} troncata: "${w.stampato}")`
+          w.tipo === 'FUORI_SEQUENZA' || w.tipo === 'CARATTERI_NON_WINANSI'
+            ? w.messaggio || `Partita ${w.partita} (${w.colonna})`
+            : `Partita ${w.partita} (${w.colonna} troncata con "…": "${w.stampato}")`
         )
         .join('; ');
   } else {

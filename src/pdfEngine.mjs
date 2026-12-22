@@ -394,9 +394,87 @@ const UNICODE_TO_WINANSI = new Map([
   [0x017E, 0x9E], [0x0178, 0x9F],
 ]);
 
+// B4: Tabella esplicita di traslitterazione per caratteri latini estesi fuori WinAnsi (es. Ł->L, đ->d, ś->s, ć->c, č->c)
+const WINANSI_LATIN_TRANSLITERATION = new Map([
+  ['Ł', 'L'], ['ł', 'l'],
+  ['Đ', 'D'], ['đ', 'd'],
+  ['Ø', 'O'], ['ø', 'o'], // Nota: Ø/ø sono in Latin-1 (0xD8/0xF8), quindi supportati nativamente da isDirectWinAnsiCodePoint prima di questa mappa
+  ['Ħ', 'H'], ['ħ', 'h'],
+  ['Ŧ', 'T'], ['ŧ', 't'],
+  ['Ŋ', 'N'], ['ŋ', 'n'],
+  ['ĸ', 'k'], ['ſ', 's'],
+  ['Ə', 'E'], ['ə', 'e'],
+  ['−', '-'], ['‐', '-'], ['‑', '-'], ['‒', '-'],
+]);
+
+function isDirectWinAnsiCodePoint(cp) {
+  if (cp === 0x09) return true;
+  if (cp >= 0x20 && cp <= 0x7e) return true;
+  if (cp >= 0xa0 && cp <= 0xff) return true;
+  return UNICODE_TO_WINANSI.has(cp);
+}
+
+/**
+ * B4: Analizza una stringa destinata al PDF WinAnsi, preservando intatti tutti i caratteri WinAnsi nativi,
+ * traslitterando i caratteri latini estesi fuori WinAnsi (es. ś->s, Ł->L, č->c) e segnalando sia i caratteri
+ * traslitterati sia quelli completamente non rappresentabili (es. greco/cirillico/emoji).
+ */
+export function analyzeAndNormalizeWinAnsiText(str) {
+  if (str === null || str === undefined || str === '') {
+    return {
+      normalizedText: '',
+      caratteriPersi: [],
+      caratteriTraslitterati: [],
+    };
+  }
+  const s = String(str);
+  let normalizedText = '';
+  const lostSet = new Set();
+  const translitMap = new Map(); // originale -> sostituto
+
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (isDirectWinAnsiCodePoint(cp)) {
+      normalizedText += ch;
+      continue;
+    }
+
+    if (WINANSI_LATIN_TRANSLITERATION.has(ch)) {
+      const repl = WINANSI_LATIN_TRANSLITERATION.get(ch);
+      normalizedText += repl;
+      translitMap.set(ch, repl);
+      continue;
+    }
+
+    // Tentativo di decomposizione NFD per lettere latine estese con segni diacritici (U+0100..U+024F, U+1E00..U+1EFF)
+    if ((cp >= 0x0100 && cp <= 0x024f) || (cp >= 0x1e00 && cp <= 0x1eff)) {
+      const base = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      if (base && [...base].every((b) => isDirectWinAnsiCodePoint(b.codePointAt(0)))) {
+        normalizedText += base;
+        translitMap.set(ch, base);
+        continue;
+      }
+    }
+
+    // Carattere non rappresentabile né traslitterabile in WinAnsi
+    if (cp >= 0x20) {
+      lostSet.add(ch);
+    }
+  }
+
+  return {
+    normalizedText,
+    caratteriPersi: Array.from(lostSet),
+    caratteriTraslitterati: Array.from(translitMap.entries()).map(([originale, sostituto]) => ({
+      originale,
+      sostituto,
+    })),
+  };
+}
+
 function encodeWinAnsiPdfLiteral(str) {
   if (str === null || str === undefined) return '()';
-  const s = String(str);
+  const { normalizedText: s } = analyzeAndNormalizeWinAnsiText(str);
   let out = '(';
   for (let i = 0; i < s.length; i++) {
     const code = s.charCodeAt(i);
@@ -491,10 +569,12 @@ function drawFittedCellText(ops, rawVal, col, dotY, pageScaleX) {
   } else if (col.isNumber) {
     text = formatQuantityDisplay(text);
   }
+  const { normalizedText } = analyzeAndNormalizeWinAnsiText(text);
+  if (!normalizedText) return { truncated: false, lines: [] };
 
   const bold = Boolean(col.bold);
   const fontRef = bold ? '/F2' : '/F1';
-  const sim = layoutCellTextForPdf(text, col, pageScaleX);
+  const sim = layoutCellTextForPdf(normalizedText, col, pageScaleX);
   if (!sim.lines || sim.lines.length === 0) return { truncated: false, lines: [] };
 
   if (sim.twoLines && sim.lines.length >= 2) {
@@ -566,16 +646,54 @@ export function inspectRegisterPdfWarnings({ type = 'cdm', rows = [], options = 
       if (col.isDate) text = formatDateDisplay(text, true);
       else if (col.isNumber) text = formatQuantityDisplay(text);
 
-      const sim = layoutCellTextForPdf(text, col, pageScaleX);
-      if (sim.truncated) {
+      const winAnsiInfo = analyzeAndNormalizeWinAnsiText(text);
+      const sim = layoutCellTextForPdf(winAnsiInfo.normalizedText || text, col, pageScaleX);
+      const printedPreview = sim.lines.join(' / ');
+
+      if (
+        winAnsiInfo.caratteriPersi.length > 0 ||
+        winAnsiInfo.caratteriTraslitterati.length > 0
+      ) {
+        const detailParts = [];
+        if (winAnsiInfo.caratteriPersi.length > 0) {
+          detailParts.push(`caratteri non stampabili omessi: "${winAnsiInfo.caratteriPersi.join('')}"`);
+        }
+        if (winAnsiInfo.caratteriTraslitterati.length > 0) {
+          detailParts.push(
+            `traslitterati in WinAnsi: ${winAnsiInfo.caratteriTraslitterati
+              .map((t) => `${t.originale}→${t.sostituto}`)
+              .join(', ')}`
+          );
+        }
         warnings.push({
+          tipo: 'CARATTERI_NON_WINANSI',
           rowId: rowData.id,
           riga: idx + 1,
           partita: rowData.partita || '',
           colonna: col.label,
           key: col.key,
           originale: text,
-          stampato: sim.lines.join(' / '),
+          stampato: printedPreview,
+          caratteriPersi: winAnsiInfo.caratteriPersi,
+          caratteriTraslitterati: winAnsiInfo.caratteriTraslitterati,
+          messaggio: `Partita ${rowData.partita || ''} (${col.label}): ${detailParts.join('; ')}.`,
+        });
+      }
+
+      const hasEllipsisTruncation =
+        sim.truncated ||
+        (!text.includes('…') && sim.lines.some((line) => String(line).includes('…')));
+      if (hasEllipsisTruncation) {
+        warnings.push({
+          tipo: 'CELLA_TRONCATA',
+          rowId: rowData.id,
+          riga: idx + 1,
+          partita: rowData.partita || '',
+          colonna: col.label,
+          key: col.key,
+          originale: text,
+          stampato: printedPreview,
+          messaggio: `Partita ${rowData.partita || ''} (${col.label}): testo troncato con "…" ("${printedPreview}").`,
         });
       }
     }
@@ -1620,7 +1738,9 @@ export function generateStatsPdf(stats, filterLabel = '') {
   }
   y -= 16;
 
-  const spRows = (stats.perSpecie || []).slice(0, 14);
+  const allSpecie = stats.perSpecie || [];
+  const hasMoreSpecie = allSpecie.length > 14;
+  const spRows = hasMoreSpecie ? allSpecie.slice(0, 13) : allSpecie.slice(0, 14);
   if (spRows.length === 0) {
     ops1.push(`BT /F1 8.5 Tf 42 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral('Nessun dato attivo nel periodo selezionato.')} Tj ET`);
     y -= 16;
@@ -1634,6 +1754,28 @@ export function generateStatsPdf(stats, filterLabel = '') {
     ops1.push(`BT /F1 7.8 Tf 455 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(s.ingressoCsmGrams) + ' Kg')} Tj ET`);
     ops1.push(`BT /F1 7.8 Tf 545 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(s.caliCsmGrams)} Kg (${s.percCaloCsm})`)} Tj ET`);
     ops1.push(`BT /F2 7.8 Tf 645 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(s.confezionatoCsmGrams) + ' Kg')} Tj ET`);
+    y -= 14;
+  }
+  if (hasMoreSpecie) {
+    const restSpecie = allSpecie.slice(13);
+    const restRicCdm = restSpecie.reduce((a, x) => a + (x.ricevutiCdmGrams || 0), 0);
+    const restCaliCdm = restSpecie.reduce((a, x) => a + (x.caliCdmGrams || 0), 0);
+    const restUscCdm = restSpecie.reduce((a, x) => a + (x.uscitaCdmGrams || 0), 0);
+    const restIngCsm = restSpecie.reduce((a, x) => a + (x.ingressoCsmGrams || 0), 0);
+    const restCaliCsm = restSpecie.reduce((a, x) => a + (x.caliCsmGrams || 0), 0);
+    const restConfCsm = restSpecie.reduce((a, x) => a + (x.confezionatoCsmGrams || 0), 0);
+    const percCdmRest = restRicCdm > 0 ? `${((restCaliCdm / restRicCdm) * 100).toFixed(1).replace('.', ',')}%` : '0%';
+    const percCsmRest = restIngCsm > 0 ? `${((restCaliCsm / restIngCsm) * 100).toFixed(1).replace('.', ',')}%` : '0%';
+    const refTotGrams = restUscCdm > 0 ? restUscCdm : restConfCsm > 0 ? restConfCsm : restRicCdm;
+    const sumLabel = `… e altre ${restSpecie.length} voci (totale ${formatGramsToIt(refTotGrams)} Kg)`;
+    ops1.push('0.22 0.28 0.36 rg');
+    ops1.push(`BT /F2 6.8 Tf 42 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(sumLabel)} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 180 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restRicCdm) + ' Kg')} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 265 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restCaliCdm)} Kg (${percCdmRest})`)} Tj ET`);
+    ops1.push(`BT /F2 7.6 Tf 365 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restUscCdm) + ' Kg')} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 455 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restIngCsm) + ' Kg')} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 545 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restCaliCsm)} Kg (${percCsmRest})`)} Tj ET`);
+    ops1.push(`BT /F2 7.6 Tf 645 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restConfCsm) + ' Kg')} Tj ET`);
     y -= 14;
   }
 
@@ -1705,8 +1847,11 @@ export function generateStatsPdf(stats, filterLabel = '') {
     return str.length > maxLen ? `${str.slice(0, maxLen - 1).trimEnd()}...` : str;
   };
 
+  const allDest = stats.perDestinatario || [];
+  const hasMoreDest = allDest.length > 14;
+  const visibleDest = hasMoreDest ? allDest.slice(0, 13) : allDest.slice(0, 14);
   let yd = splitY - 15;
-  for (const d of (stats.perDestinatario || []).slice(0, 14)) {
+  for (const d of visibleDest) {
     if (yd < 38) break;
     ops2.push('0.08 0.10 0.14 rg');
     ops2.push(`BT /F1 7.3 Tf 42 ${yd.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(clipText(d.destinatario, 44))} Tj ET`);
@@ -1715,15 +1860,43 @@ export function generateStatsPdf(stats, filterLabel = '') {
     );
     yd -= 13;
   }
+  if (hasMoreDest && yd >= 25) {
+    const restDest = allDest.slice(13);
+    const restDestGrams = restDest.reduce((a, x) => a + (x.confezionatoGrams || 0), 0);
+    const restDestCount = restDest.reduce((a, x) => a + (x.spedizioniCount || 0), 0);
+    const destSumLabel = `… e altre ${restDest.length} voci (totale ${formatGramsToIt(restDestGrams)} Kg)`;
+    ops2.push('0.22 0.28 0.36 rg');
+    ops2.push(`BT /F2 7.2 Tf 42 ${yd.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(destSumLabel)} Tj ET`);
+    ops2.push(
+      `BT /F2 7.2 Tf 315 ${yd.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restDestGrams)} Kg (${restDestCount})`)} Tj ET`
+    );
+    yd -= 13;
+  }
 
+  const allZone = stats.perZona || [];
+  const hasMoreZone = allZone.length > 14;
+  const visibleZone = hasMoreZone ? allZone.slice(0, 13) : allZone.slice(0, 14);
   let yz = splitY - 15;
-  for (const z of (stats.perZona || []).slice(0, 14)) {
+  for (const z of visibleZone) {
     if (yz < 38) break;
     const zLbl = [z.zona, z.fornitore ? `(${z.fornitore})` : '', z.classe ? `[Cl.${z.classe}]` : ''].filter(Boolean).join(' ');
     ops2.push('0.08 0.10 0.14 rg');
     ops2.push(`BT /F1 7.3 Tf 431 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(clipText(zLbl, 45))} Tj ET`);
     ops2.push(
       `BT /F2 7.3 Tf 700 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(z.ricevutiGrams)} / ${formatGramsToIt(z.uscitaGrams)}`)} Tj ET`
+    );
+    yz -= 13;
+  }
+  if (hasMoreZone && yz >= 25) {
+    const restZone = allZone.slice(13);
+    const restZoneRic = restZone.reduce((a, x) => a + (x.ricevutiGrams || 0), 0);
+    const restZoneUsc = restZone.reduce((a, x) => a + (x.uscitaGrams || 0), 0);
+    const refZoneTot = restZoneUsc > 0 ? restZoneUsc : restZoneRic;
+    const zoneSumLabel = `… e altre ${restZone.length} voci (totale ${formatGramsToIt(refZoneTot)} Kg)`;
+    ops2.push('0.22 0.28 0.36 rg');
+    ops2.push(`BT /F2 7.2 Tf 431 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(zoneSumLabel)} Tj ET`);
+    ops2.push(
+      `BT /F2 7.2 Tf 700 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restZoneRic)} / ${formatGramsToIt(restZoneUsc)}`)} Tj ET`
     );
     yz -= 13;
   }

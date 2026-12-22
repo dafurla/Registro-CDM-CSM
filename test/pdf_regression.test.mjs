@@ -8,6 +8,7 @@ import {
   generateRegisterPdf,
   generateQuadraturaPdf,
   stripVerticalClodiaPrintCredit,
+  inspectRegisterPdfWarnings,
 } from '../src/pdfEngine.mjs';
 import { createInitialData } from '../src/store.mjs';
 import { computeQuadratura } from '../src/quadratura.mjs';
@@ -276,4 +277,16 @@ test('1.7 & 2.6 Regressione PDF: modelli vettoriali Clodia Print + bollo UE IT/4
 
   const html = fs.readFileSync(path.join(ROOT_DIR, 'public', 'index.html'), 'utf8');
   assert.match(html, /<span>UE<\/span>\s*<strong>IT\/41<\/strong>\s*<span>CDM<\/span>/);
+
+  // 4) B4: Verifica che le righe standard WinAnsi del fixture Clodia Print non generino falsi warning CARATTERI_NON_WINANSI
+  const cdmFixtureWarns = inspectRegisterPdfWarnings({
+    type: 'cdm',
+    rows: demo.cdmRows,
+    options: { layoutMode: 'modulo_a3' },
+  });
+  assert.equal(
+    cdmFixtureWarns.filter((w) => w.tipo === 'CARATTERI_NON_WINANSI').length,
+    0,
+    'Nessun falso positivo CARATTERI_NON_WINANSI sui dati italiani WinAnsi standard'
+  );
 });
