@@ -8,6 +8,7 @@ import { startServer } from '../src/server.mjs';
 import { loadStoreWithMeta, saveStore } from '../src/store.mjs';
 import { readAuditEvents } from '../src/audit.mjs';
 import { IMMUTABLE_BOLLO_CE, loadConfigSync, saveConfig } from '../src/config.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-f3-all-'));
@@ -38,7 +39,9 @@ function inflatePdfStreams(pdfBuf) {
 
 test('3.1 Configurazione azienda e frontespizio: data/config.json, bollo UE IT/41 CDM immutabile, N° PAGINE automatico e Soluzione A Veterinario con Audit', async () => {
   const tmpDir = makeTempDir();
+  const UNLOCK_F3 = 'Sblocco-Config-F3-2026!';
   try {
+    saveForzaturaUnlockPasswordSync(UNLOCK_F3, { dataDir: tmpDir, updatedBy: 'Admin Test' });
     const { server, port } = await startServer({
       startPort: 14900,
       maxPort: 14910,
@@ -56,7 +59,11 @@ test('3.1 Configurazione azienda e frontespizio: data/config.json, bollo UE IT/4
       // Validazione errori su campi mancanti (422)
       const badRes = await fetch(`http://127.0.0.1:${port}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Operatore': 'Admin Test',
+          'X-Forzatura-Password': UNLOCK_F3,
+        },
         body: JSON.stringify({ azienda: { ragioneSociale: '' } }),
       });
       assert.equal(badRes.status, 422);
@@ -64,7 +71,11 @@ test('3.1 Configurazione azienda e frontespizio: data/config.json, bollo UE IT/4
       // Modifica valida (veterinario personalizzato + volume CDM da 60 pagine + tentativo di alterare bolloCe che deve restare UE IT/41 CDM)
       const putRes = await fetch(`http://127.0.0.1:${port}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Admin Test' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Operatore': 'Admin Test',
+          'X-Forzatura-Password': UNLOCK_F3,
+        },
         body: JSON.stringify({
           bolloCe: 'TENTATIVO_MODIFICA_BOLLO',
           azienda: {
@@ -295,8 +306,9 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
         }),
       });
       assert.equal(bootRes.status, 201);
-      assert.match(bootRes.headers.get('set-cookie') || '', /clam_sid=.*HttpOnly/i);
-      const adminToken = (await bootRes.json()).token;
+      const bootSetCookie = bootRes.headers.get('set-cookie') || '';
+      assert.match(bootSetCookie, /clam_sid=.*HttpOnly/i);
+      const adminCookie = bootSetCookie.split(';')[0];
 
       // Verifica che in data/users.json NON esista la password in chiaro
       const rawUsersFile = fs.readFileSync(path.join(tmpDir, 'users.json'), 'utf8');
@@ -313,7 +325,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${adminToken}`,
+            Cookie: adminCookie,
           },
           body: JSON.stringify(u),
         });
@@ -327,23 +339,23 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
           body: JSON.stringify({ username, password }),
         });
         assert.equal(r.status, 200);
-        return (await r.json()).token;
+        return (r.headers.get('set-cookie') || '').split(';')[0];
       };
 
-      const tokCdm = await loginAs('op_cdm', 'PasswordCdm1!');
-      const tokCsm = await loginAs('op_csm', 'PasswordCsm1!');
-      const tokRead = await loginAs('lettore', 'PasswordRead1!');
+      const cookieCdm = await loginAs('op_cdm', 'PasswordCdm1!');
+      const cookieCsm = await loginAs('op_csm', 'PasswordCsm1!');
+      const cookieRead = await loginAs('lettore', 'PasswordRead1!');
 
       // Ruolo sola_lettura: legge /api/state (200), ma bloccato in scrittura (403)
       assert.equal(
-        (await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { Authorization: `Bearer ${tokRead}` } })).status,
+        (await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { Cookie: cookieRead } })).status,
         200
       );
       assert.equal(
         (
           await fetch(`http://127.0.0.1:${port}/api/rows/cdm`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokRead}` },
+            headers: { 'Content-Type': 'application/json', Cookie: cookieRead },
             body: JSON.stringify({ data: '2026-11-20', specie: 'Cozze', quantitaIngresso: '100', caliMorie: '0' }),
           })
         ).status,
@@ -355,7 +367,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${tokCdm}`,
+          Cookie: cookieCdm,
           'X-Operatore': 'FalsoNome',
         },
         body: JSON.stringify({
@@ -371,7 +383,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
 
       const cdmOnCsm = await fetch(`http://127.0.0.1:${port}/api/rows/csm`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokCdm}` },
+        headers: { 'Content-Type': 'application/json', Cookie: cookieCdm },
         body: JSON.stringify({ data: '2026-11-20', specie: 'Cozze', quantitaIngresso: '100', caliMorie: '0' }),
       });
       assert.equal(cdmOnCsm.status, 403);
@@ -379,7 +391,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
       // Ruolo operatore_csm: scrive su CSM (201), ma bloccato su CDM (403) e su PUT /api/config (403)
       const csmWrite = await fetch(`http://127.0.0.1:${port}/api/rows/csm`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokCsm}` },
+        headers: { 'Content-Type': 'application/json', Cookie: cookieCsm },
         body: JSON.stringify({
           data: '2026-11-20',
           partitaCdm: '-',
@@ -395,7 +407,7 @@ test('3.5 Multi-postazione: default 127.0.0.1, autenticazione scrypt, ruoli (adm
 
       const csmOnConfig = await fetch(`http://127.0.0.1:${port}/api/config`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokCsm}` },
+        headers: { 'Content-Type': 'application/json', Cookie: cookieCsm },
         body: JSON.stringify({}),
       });
       assert.equal(csmOnConfig.status, 403);
@@ -434,8 +446,8 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
     });
 
     try {
-      // 1) Sei postazioni leggono tutte contemporaneamente lo stato iniziale (3 righe demo -> tutte vedono suggerita "004/26")
-      //    e inviano nello stesso istante POST /api/rows/cdm con partita: "004/26" e _autoPartita: true!
+      // 1) Sei postazioni leggono tutte contemporaneamente lo stato iniziale vuoto (tutte vedono suggerita "001/26")
+      //    e inviano nello stesso istante POST /api/rows/cdm con partita: "001/26" e _autoPartita: true!
       const parallelClients = Array.from({ length: 6 }, (_, idx) =>
         fetch(`http://127.0.0.1:${port}/api/rows/cdm`, {
           method: 'POST',
@@ -444,7 +456,7 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
             'X-Operatore': `Postazione-${idx + 1}`,
           },
           body: JSON.stringify({
-            partita: '004/26',
+            partita: '001/26',
             data: '2026-11-28',
             specie: 'Vongole Veraci',
             quantitaIngresso: String(100 + idx * 10),
@@ -461,12 +473,12 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
       const bodies = await Promise.all(responses.map((r) => r.json()));
       const assignedCodes = bodies.map((b) => b.row.partita).sort();
       assert.deepEqual(assignedCodes, [
+        '001/26',
+        '002/26',
+        '003/26',
         '004/26',
         '005/26',
         '006/26',
-        '007/26',
-        '008/26',
-        '009/26',
       ]);
 
       // 2) Test Optimistic Locking (rowVersion): due operatori aprono la stessa riga (rowVersion = 1)
@@ -480,7 +492,6 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Operatore-A' },
           body: JSON.stringify({
-            ...targetRow,
             note: 'Modifica Operatore A',
             expectedVersion: 1,
           }),
@@ -489,7 +500,6 @@ test('3.5 Test di concorrenza multi-client: 6 client registrano contemporaneamen
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Operatore-B' },
           body: JSON.stringify({
-            ...targetRow,
             note: 'Modifica Operatore B',
             expectedVersion: 1,
           }),

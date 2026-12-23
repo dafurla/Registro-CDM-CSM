@@ -7,6 +7,7 @@ import { computeQuadratura } from '../src/quadratura.mjs';
 import { createInitialData, loadStoreWithMeta, saveStore } from '../src/store.mjs';
 import { migrateStateObject } from '../src/migrate.mjs';
 import { startServer } from '../src/server.mjs';
+import { saveForzaturaUnlockPasswordSync } from '../src/forzatura.mjs';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'clam-quad-test-'));
@@ -17,7 +18,19 @@ function closeServer(srv) {
 }
 
 test("1.4 Caso d'esempio ufficiale: 001/26 -> 1.165 kg depurati, 1.165 kg spediti con S-001, giacenza 0", () => {
-  const demo = migrateStateObject(createInitialData());
+  const base = createInitialData();
+  base.cdmRows = [
+    { id: 'q-cdm-1', partita: '001/26', data: '2026-11-30', specie: 'Vongole Veraci', quantitaIngresso: '1200', caliMorie: '35', quantitaUscita: '1165' },
+    { id: 'q-cdm-2', partita: '002/26', data: '2026-11-30', specie: 'Cozze', quantitaIngresso: '2500', caliMorie: '80', quantitaUscita: '2420' },
+    { id: 'q-cdm-3', partita: '003/26', data: '2026-11-30', specie: 'Fasolari', quantitaIngresso: '450,5', caliMorie: '12,5', quantitaUscita: '438' },
+  ];
+  base.csmRows = [
+    { id: 'q-csm-1', partita: 'S-001', data: '2026-11-30', partitaCdm: '001/26', specie: 'Vongole Veraci', quantitaIngresso: '1165', caliMorie: '15', pesoConfezionato: '1150' },
+    { id: 'q-csm-2', partita: 'S-002', data: '2026-11-30', partitaCdm: '-', specie: 'Ostriche', quantitaIngresso: '300', caliMorie: '4', pesoConfezionato: '296' },
+    { id: 'q-csm-3', partita: 'S-003', data: '2026-11-30', partitaCdm: '-', specie: 'Cannelli', quantitaIngresso: '180', caliMorie: '5', pesoConfezionato: '175' },
+    { id: 'q-csm-4', partita: 'S-004', data: '2026-11-30', partitaCdm: '-', specie: 'Tartufi', quantitaIngresso: '95', caliMorie: '2', pesoConfezionato: '93' },
+  ];
+  const demo = migrateStateObject(base);
   const quad = computeQuadratura(demo.cdmRows, demo.csmRows, {
     sogliaGiorni: 5,
     todayYmd: demo.cdmRows[0].data,
@@ -57,6 +70,8 @@ test('1.4 Superamento giacenza bloccato (409) salvo conferma esplicita registrat
     ];
     state.csmRows = [];
     await saveStore(state, tmpDir);
+    const UNLOCK_CRED = 'Sblocco-Quadratura-Test-2026!';
+    saveForzaturaUnlockPasswordSync(UNLOCK_CRED, { dataDir: tmpDir, updatedBy: 'Admin Test' });
 
     const { server, port } = await startServer({
       startPort: 14680,
@@ -95,7 +110,8 @@ test('1.4 Superamento giacenza bloccato (409) salvo conferma esplicita registrat
           quantitaIngresso: '500',
           caliMorie: '0',
           _forzaGiacenza: true,
-          _motivoForzatura: 'Scostamento bilancia di spedizione',
+          _passwordForzatura: UNLOCK_CRED,
+          _motivoForzatura: 'Scostamento bilancia di spedizione verificato',
         }),
       });
       assert.equal(resForce.status, 201);

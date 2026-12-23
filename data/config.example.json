@@ -56,10 +56,18 @@
     "portaPreferita": 3456,
     "richiediAutenticazione": false,
     "sessioneDurataOre": 12,
+    "sessioneInattivitaMinuti": 30,
     "https": {
       "abilitato": false,
       "certPath": "",
       "keyPath": ""
     }
+  },
+  "backup": {
+    "intervalloIntradayMinuti": 10,
+    "maxIntraday": 48,
+    "maxGiornalieri": 30,
+    "maxPreOperazione": 20,
+    "cartellaEsterna": ""
   }
 }

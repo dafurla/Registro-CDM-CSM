@@ -2,19 +2,31 @@
 node_modules/
 npm-debug.log*
 
-# Archivio dati operativo locale, utenti, audit log e backup aziendali
+# Archivio dati operativo locale, utenti, credenziali, audit log e backup aziendali
 # (generati automaticamente in locale al primo avvio; non pubblicare su GitHub)
 data/*
 !data/.gitkeep
 !data/config.example.json
 
-# File temporanei, di stato runtime e dump di analisi
+# Esclusioni esplicite dei file sensibili e di stato runtime in data/ (B6)
+data/.instance.lock
+data/audit.head
+data/forzatura.json
+data/users.json
+data/.external_backup_status.json
+data/.wizard_state.json
+data/api_tokens.json
+
+# File temporanei, di stato runtime e artefatti di build/analisi
 *.tmp
 *.tmp.*
 *.corrotto*
 .port
 .port.err
+.instance.lock
 repomix-output.*
+dist/
+coverage/
 
 # File di sistema operativo ed editor
 .DS_Store

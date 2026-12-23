@@ -394,9 +394,87 @@ const UNICODE_TO_WINANSI = new Map([
   [0x017E, 0x9E], [0x0178, 0x9F],
 ]);
 
+// B4: Tabella esplicita di traslitterazione per caratteri latini estesi fuori WinAnsi (es. Ł->L, đ->d, ś->s, ć->c, č->c)
+const WINANSI_LATIN_TRANSLITERATION = new Map([
+  ['Ł', 'L'], ['ł', 'l'],
+  ['Đ', 'D'], ['đ', 'd'],
+  ['Ø', 'O'], ['ø', 'o'], // Nota: Ø/ø sono in Latin-1 (0xD8/0xF8), quindi supportati nativamente da isDirectWinAnsiCodePoint prima di questa mappa
+  ['Ħ', 'H'], ['ħ', 'h'],
+  ['Ŧ', 'T'], ['ŧ', 't'],
+  ['Ŋ', 'N'], ['ŋ', 'n'],
+  ['ĸ', 'k'], ['ſ', 's'],
+  ['Ə', 'E'], ['ə', 'e'],
+  ['−', '-'], ['‐', '-'], ['‑', '-'], ['‒', '-'],
+]);
+
+function isDirectWinAnsiCodePoint(cp) {
+  if (cp === 0x09) return true;
+  if (cp >= 0x20 && cp <= 0x7e) return true;
+  if (cp >= 0xa0 && cp <= 0xff) return true;
+  return UNICODE_TO_WINANSI.has(cp);
+}
+
+/**
+ * B4: Analizza una stringa destinata al PDF WinAnsi, preservando intatti tutti i caratteri WinAnsi nativi,
+ * traslitterando i caratteri latini estesi fuori WinAnsi (es. ś->s, Ł->L, č->c) e segnalando sia i caratteri
+ * traslitterati sia quelli completamente non rappresentabili (es. greco/cirillico/emoji).
+ */
+export function analyzeAndNormalizeWinAnsiText(str) {
+  if (str === null || str === undefined || str === '') {
+    return {
+      normalizedText: '',
+      caratteriPersi: [],
+      caratteriTraslitterati: [],
+    };
+  }
+  const s = String(str);
+  let normalizedText = '';
+  const lostSet = new Set();
+  const translitMap = new Map(); // originale -> sostituto
+
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (isDirectWinAnsiCodePoint(cp)) {
+      normalizedText += ch;
+      continue;
+    }
+
+    if (WINANSI_LATIN_TRANSLITERATION.has(ch)) {
+      const repl = WINANSI_LATIN_TRANSLITERATION.get(ch);
+      normalizedText += repl;
+      translitMap.set(ch, repl);
+      continue;
+    }
+
+    // Tentativo di decomposizione NFD per lettere latine estese con segni diacritici (U+0100..U+024F, U+1E00..U+1EFF)
+    if ((cp >= 0x0100 && cp <= 0x024f) || (cp >= 0x1e00 && cp <= 0x1eff)) {
+      const base = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      if (base && [...base].every((b) => isDirectWinAnsiCodePoint(b.codePointAt(0)))) {
+        normalizedText += base;
+        translitMap.set(ch, base);
+        continue;
+      }
+    }
+
+    // Carattere non rappresentabile né traslitterabile in WinAnsi
+    if (cp >= 0x20) {
+      lostSet.add(ch);
+    }
+  }
+
+  return {
+    normalizedText,
+    caratteriPersi: Array.from(lostSet),
+    caratteriTraslitterati: Array.from(translitMap.entries()).map(([originale, sostituto]) => ({
+      originale,
+      sostituto,
+    })),
+  };
+}
+
 function encodeWinAnsiPdfLiteral(str) {
   if (str === null || str === undefined) return '()';
-  const s = String(str);
+  const { normalizedText: s } = analyzeAndNormalizeWinAnsiText(str);
   let out = '(';
   for (let i = 0; i < s.length; i++) {
     const code = s.charCodeAt(i);
@@ -491,10 +569,12 @@ function drawFittedCellText(ops, rawVal, col, dotY, pageScaleX) {
   } else if (col.isNumber) {
     text = formatQuantityDisplay(text);
   }
+  const { normalizedText } = analyzeAndNormalizeWinAnsiText(text);
+  if (!normalizedText) return { truncated: false, lines: [] };
 
   const bold = Boolean(col.bold);
   const fontRef = bold ? '/F2' : '/F1';
-  const sim = layoutCellTextForPdf(text, col, pageScaleX);
+  const sim = layoutCellTextForPdf(normalizedText, col, pageScaleX);
   if (!sim.lines || sim.lines.length === 0) return { truncated: false, lines: [] };
 
   if (sim.twoLines && sim.lines.length >= 2) {
@@ -536,6 +616,19 @@ export function inspectRegisterPdfWarnings({ type = 'cdm', rows = [], options = 
   const warnings = [];
   rows.forEach((rowData, idx) => {
     if (!rowData) return;
+    if (rowData.fuoriSequenza === true) {
+      warnings.push({
+        tipo: 'FUORI_SEQUENZA',
+        rowId: rowData.id,
+        riga: idx + 1,
+        partita: rowData.partita || '',
+        colonna: 'Sequenza Lotto',
+        key: 'partita',
+        originale: rowData.partita || '',
+        stampato: 'Accodata dopo righe già stampate (fuori sequenza logica)',
+        messaggio: `Partita ${rowData.partita || ''}: riga inserita fuori sequenza dopo righe già stampate per preservare gli slot fisici del prestampato.`,
+      });
+    }
     const isCancelled = rowData.stato === 'ANNULLATA';
     for (const col of geom.columns) {
       let val = rowData[col.key];
@@ -553,16 +646,54 @@ export function inspectRegisterPdfWarnings({ type = 'cdm', rows = [], options = 
       if (col.isDate) text = formatDateDisplay(text, true);
       else if (col.isNumber) text = formatQuantityDisplay(text);
 
-      const sim = layoutCellTextForPdf(text, col, pageScaleX);
-      if (sim.truncated) {
+      const winAnsiInfo = analyzeAndNormalizeWinAnsiText(text);
+      const sim = layoutCellTextForPdf(winAnsiInfo.normalizedText || text, col, pageScaleX);
+      const printedPreview = sim.lines.join(' / ');
+
+      if (
+        winAnsiInfo.caratteriPersi.length > 0 ||
+        winAnsiInfo.caratteriTraslitterati.length > 0
+      ) {
+        const detailParts = [];
+        if (winAnsiInfo.caratteriPersi.length > 0) {
+          detailParts.push(`caratteri non stampabili omessi: "${winAnsiInfo.caratteriPersi.join('')}"`);
+        }
+        if (winAnsiInfo.caratteriTraslitterati.length > 0) {
+          detailParts.push(
+            `traslitterati in WinAnsi: ${winAnsiInfo.caratteriTraslitterati
+              .map((t) => `${t.originale}→${t.sostituto}`)
+              .join(', ')}`
+          );
+        }
         warnings.push({
+          tipo: 'CARATTERI_NON_WINANSI',
           rowId: rowData.id,
           riga: idx + 1,
           partita: rowData.partita || '',
           colonna: col.label,
           key: col.key,
           originale: text,
-          stampato: sim.lines.join(' / '),
+          stampato: printedPreview,
+          caratteriPersi: winAnsiInfo.caratteriPersi,
+          caratteriTraslitterati: winAnsiInfo.caratteriTraslitterati,
+          messaggio: `Partita ${rowData.partita || ''} (${col.label}): ${detailParts.join('; ')}.`,
+        });
+      }
+
+      const hasEllipsisTruncation =
+        sim.truncated ||
+        (!text.includes('…') && sim.lines.some((line) => String(line).includes('…')));
+      if (hasEllipsisTruncation) {
+        warnings.push({
+          tipo: 'CELLA_TRONCATA',
+          rowId: rowData.id,
+          riga: idx + 1,
+          partita: rowData.partita || '',
+          colonna: col.label,
+          key: col.key,
+          originale: text,
+          stampato: printedPreview,
+          messaggio: `Partita ${rowData.partita || ''} (${col.label}): testo troncato con "…" ("${printedPreview}").`,
         });
       }
     }
@@ -600,47 +731,193 @@ function computeAlignedX(text, fontSize, bold, col) {
  * @param {number} [params.options.offsetMmY=0] - Fine printer calibration Y offset in mm
  * @param {string} [params.options.textColor='navy'] - 'black' or 'navy' (pen-like dark blue/black)
  */
+export function computeAuthoritativeSlotLayout(
+  rows = [],
+  { startPageNumber = 1, rowsPerPage = 31 } = {}
+) {
+  const byRowId = new Map();
+  const occupiedBySlot = new Map(); // slotNumber (1-based nel volume) -> rowId
+  const conflicts = [];
+  let maxPrintedSlot = 0;
+
+  // 1) Primo passaggio: fissa gli slot autoritativi e immutabili delle righe già stampate
+  rows.forEach((row, idx) => {
+    if (!row || !row.stampata) return;
+    let paginaRegistro;
+    let rigaFoglio;
+    if (
+      Number.isInteger(row.stampataPagina) &&
+      row.stampataPagina >= startPageNumber &&
+      Number.isInteger(row.stampataRigaFoglio) &&
+      row.stampataRigaFoglio >= 1 &&
+      row.stampataRigaFoglio <= rowsPerPage
+    ) {
+      paginaRegistro = row.stampataPagina;
+      rigaFoglio = row.stampataRigaFoglio;
+    } else {
+      // Fallback per righe legacy prive di coordinate salvate
+      let fallbackSlot = idx + 1;
+      while (occupiedBySlot.has(fallbackSlot)) fallbackSlot += 1;
+      const fbSheet = Math.floor((fallbackSlot - 1) / rowsPerPage);
+      paginaRegistro = startPageNumber + fbSheet;
+      rigaFoglio = ((fallbackSlot - 1) % rowsPerPage) + 1;
+    }
+
+    const sheetIndex = paginaRegistro - startPageNumber;
+    const slotIndex0 = rigaFoglio - 1;
+    const slotNumber = sheetIndex * rowsPerPage + rigaFoglio;
+
+    if (occupiedBySlot.has(slotNumber)) {
+      conflicts.push({
+        slotNumber,
+        paginaRegistro,
+        rigaFoglio,
+        existingRowId: occupiedBySlot.get(slotNumber),
+        conflictingRowId: row.id,
+      });
+    } else {
+      occupiedBySlot.set(slotNumber, row.id);
+    }
+
+    if (slotNumber > maxPrintedSlot) {
+      maxPrintedSlot = slotNumber;
+    }
+
+    byRowId.set(row.id, {
+      id: row.id,
+      row,
+      slotNumber,
+      sheetIndex,
+      paginaRegistro,
+      slotIndex0,
+      rigaFoglio,
+      alreadyPrinted: true,
+    });
+  });
+
+  // 2) Secondo passaggio: le righe non stampate (attive o annullate) ricevono esclusivamente slot
+  //    DOPO lo slot massimo già stampato nel volume, senza mai sovrascrivere slot occupati.
+  let cursor = maxPrintedSlot;
+  for (const row of rows) {
+    if (!row || row.stampata) continue;
+    cursor += 1;
+    while (occupiedBySlot.has(cursor)) {
+      cursor += 1;
+    }
+    occupiedBySlot.set(cursor, row.id);
+    const sheetIndex = Math.floor((cursor - 1) / rowsPerPage);
+    const slotIndex0 = (cursor - 1) % rowsPerPage;
+    const paginaRegistro = startPageNumber + sheetIndex;
+    const rigaFoglio = slotIndex0 + 1;
+
+    byRowId.set(row.id, {
+      id: row.id,
+      row,
+      slotNumber: cursor,
+      sheetIndex,
+      paginaRegistro,
+      slotIndex0,
+      rigaFoglio,
+      alreadyPrinted: false,
+    });
+  }
+
+  const maxAssignedSlot = Math.max(maxPrintedSlot, cursor);
+  return {
+    byRowId,
+    occupiedBySlot,
+    conflicts,
+    maxPrintedSlot,
+    maxAssignedSlot,
+    nextAvailableSlot: maxAssignedSlot + 1,
+  };
+}
+
+export function verifySlotInvariant(
+  rows = [],
+  { startPageNumber = 1, rowsPerPage = 31, volumeId = '' } = {}
+) {
+  const layout = computeAuthoritativeSlotLayout(rows, { startPageNumber, rowsPerPage });
+  const pairSeen = new Map();
+  const duplicatePairs = [...layout.conflicts];
+  for (const entry of layout.byRowId.values()) {
+    const key = `${volumeId}:${entry.paginaRegistro}:${entry.rigaFoglio}`;
+    if (pairSeen.has(key)) {
+      duplicatePairs.push({
+        slotNumber: entry.slotNumber,
+        paginaRegistro: entry.paginaRegistro,
+        rigaFoglio: entry.rigaFoglio,
+        existingRowId: pairSeen.get(key),
+        conflictingRowId: entry.id,
+      });
+    } else {
+      pairSeen.set(key, entry.id);
+    }
+  }
+  return {
+    ok: duplicatePairs.length === 0,
+    conflicts: duplicatePairs,
+    layout,
+  };
+}
+
 export function computeIncrementalPrintPlan(
   rows = [],
   { startPageNumber = 1, rowsPerPage = 31, reprintRowIds = null } = {}
 ) {
   const reprintSet = Array.isArray(reprintRowIds) && reprintRowIds.length > 0 ? new Set(reprintRowIds) : null;
-  const totalSheets = Math.ceil(rows.length / rowsPerPage);
-  const sheets = [];
+  const inv = verifySlotInvariant(rows, { startPageNumber, rowsPerPage });
+  if (!inv.ok) {
+    const c = inv.conflicts[0];
+    throw new Error(
+      `Invariante slot di stampa violato: Pag. ${c.paginaRegistro}, Riga ${c.rigaFoglio} assegnata a più righe (${c.existingRowId}, ${c.conflictingRowId}).`
+    );
+  }
+  const { byRowId } = inv.layout;
+  const printedSheets = new Set();
+  for (const entry of byRowId.values()) {
+    if (entry.alreadyPrinted) printedSheets.add(entry.sheetIndex);
+  }
+
+  const sheetsMap = new Map(); // sheetIndex -> array of matchingSlots
   const targetRowIds = [];
 
-  for (let p = 0; p < totalSheets; p++) {
-    const pageRows = rows.slice(p * rowsPerPage, (p + 1) * rowsPerPage);
-    const matchingSlots = [];
-    for (let r = 0; r < pageRows.length; r++) {
-      const row = pageRows[r];
-      if (!row) continue;
-      const include = reprintSet ? reprintSet.has(row.id) : !row.stampata;
-      if (include) {
-        targetRowIds.push(row.id);
-        matchingSlots.push({
-          id: row.id,
-          partita: row.partita || '',
-          specie: row.specie || '',
-          data: row.data || '',
-          stato: row.stato || 'ATTIVA',
-          alreadyPrinted: Boolean(row.stampata),
-          slotIndex0: r,
-          rigaFoglio: r + 1,
-          numeroGlobale: p * rowsPerPage + r + 1,
-          paginaRegistro: startPageNumber + p,
-        });
-      }
+  for (const row of rows) {
+    if (!row) continue;
+    const entry = byRowId.get(row.id);
+    if (!entry) continue;
+    const include = reprintSet ? reprintSet.has(row.id) : !row.stampata;
+    if (!include) continue;
+
+    targetRowIds.push(row.id);
+    if (!sheetsMap.has(entry.sheetIndex)) {
+      sheetsMap.set(entry.sheetIndex, []);
     }
-    if (matchingSlots.length > 0) {
-      sheets.push({
-        sheetIndex: p,
-        paginaRegistro: startPageNumber + p,
-        sheetAlreadyStarted: pageRows.some((x) => Boolean(x?.stampata)),
-        rows: matchingSlots,
-      });
-    }
+    sheetsMap.get(entry.sheetIndex).push({
+      id: row.id,
+      partita: row.partita || '',
+      specie: row.specie || '',
+      data: row.data || '',
+      stato: row.stato || 'ATTIVA',
+      fuoriSequenza: Boolean(row.fuoriSequenza),
+      alreadyPrinted: Boolean(row.stampata),
+      slotIndex0: entry.slotIndex0,
+      rigaFoglio: entry.rigaFoglio,
+      numeroGlobale: entry.slotNumber,
+      paginaRegistro: entry.paginaRegistro,
+    });
   }
+
+  const sortedSheetIndices = [...sheetsMap.keys()].sort((a, b) => a - b);
+  const sheets = sortedSheetIndices.map((p) => {
+    const matchingSlots = sheetsMap.get(p).sort((a, b) => a.rigaFoglio - b.rigaFoglio);
+    return {
+      sheetIndex: p,
+      paginaRegistro: startPageNumber + p,
+      sheetAlreadyStarted: printedSheets.has(p),
+      rows: matchingSlots,
+    };
+  });
 
   return {
     mode: reprintSet ? 'reprint' : 'incremental',
@@ -877,27 +1154,52 @@ export function generateRegisterPdf({ type = 'cdm', rows = [], options = {} }) {
   }
 
   // 2) Table Pages (31 rows per page)
-  const rawSheetCount = Math.ceil(rows.length / geom.rowsPerPage);
-  const totalPages = Math.max(minTablePages, rawSheetCount);
+  // In modalità selettiva/incrementale (prestampato A3 o ristampa) usa gli slot autoritativi;
+  // in modalità modulo completo A3/A4 (rigenerazione totale) mantiene l'ordine dell'array (A2).
   const { sx, sy, tx, ty } = computeTransform(geom.tableCrop);
-
   let sheetIndicesToEmit = [];
+  let selectiveSheetSlots = null; // Map<sheetIndex, Array<row|null>(31)>
+  let selectivePrintedSheets = null;
+
   if (isSelectivePrint) {
-    for (let p = 0; p < rawSheetCount; p++) {
-      const pageRows = rows.slice(p * geom.rowsPerPage, (p + 1) * geom.rowsPerPage);
+    const inv = verifySlotInvariant(rows, { startPageNumber, rowsPerPage: geom.rowsPerPage });
+    if (!inv.ok) {
+      const c = inv.conflicts[0];
+      throw new Error(
+        `Invariante slot di stampa violato: Pag. ${c.paginaRegistro}, Riga ${c.rigaFoglio} assegnata a più righe.`
+      );
+    }
+    selectiveSheetSlots = new Map();
+    selectivePrintedSheets = new Set();
+    let maxSheetIdx = 0;
+    for (const entry of inv.layout.byRowId.values()) {
+      if (entry.sheetIndex > maxSheetIdx) maxSheetIdx = entry.sheetIndex;
+      if (!selectiveSheetSlots.has(entry.sheetIndex)) {
+        selectiveSheetSlots.set(entry.sheetIndex, new Array(geom.rowsPerPage).fill(null));
+      }
+      selectiveSheetSlots.get(entry.sheetIndex)[entry.slotIndex0] = entry.row;
+      if (entry.alreadyPrinted) selectivePrintedSheets.add(entry.sheetIndex);
+    }
+    const sortedSelectiveSheets = [...selectiveSheetSlots.keys()].sort((a, b) => a - b);
+    for (const p of sortedSelectiveSheets) {
+      const pageRows = selectiveSheetSlots.get(p);
       const hasTarget = pageRows.some((r) => (reprintSet ? reprintSet.has(r?.id) : r && !r.stampata));
       if (hasTarget) sheetIndicesToEmit.push(p);
     }
     if (sheetIndicesToEmit.length === 0) {
       // Nessuna riga nuova da stampare: emette 1 foglio vuoto così il PDF resta formalmente valido
-      sheetIndicesToEmit = [Math.max(0, rawSheetCount - 1)];
+      sheetIndicesToEmit = [maxSheetIdx];
     }
   } else {
+    const rawSheetCount = Math.ceil(rows.length / geom.rowsPerPage);
+    const totalPages = Math.max(minTablePages, rawSheetCount);
     for (let p = 0; p < totalPages; p++) sheetIndicesToEmit.push(p);
   }
 
   for (const p of sheetIndicesToEmit) {
-    const pageRows = rows.slice(p * geom.rowsPerPage, (p + 1) * geom.rowsPerPage);
+    const pageRows = isSelectivePrint
+      ? selectiveSheetSlots.get(p) || new Array(geom.rowsPerPage).fill(null)
+      : rows.slice(p * geom.rowsPerPage, (p + 1) * geom.rowsPerPage);
     const ops = [];
     ops.push(`q ${sx.toFixed(5)} 0 0 ${sy.toFixed(5)} ${tx.toFixed(4)} ${ty.toFixed(4)} cm`);
     if (!isDataOnly) {
@@ -906,7 +1208,11 @@ export function generateRegisterPdf({ type = 'cdm', rows = [], options = {} }) {
     ops.push(inkColorCmd);
 
     // Su foglio prestampato già parzialmente compilato evita di ristampare "Pag. X" sopra quello esistente
-    const sheetHadPrintedRows = isSelectivePrint && isDataOnly && Boolean(pageRows[0]?.stampata) && !(reprintSet && reprintSet.has(pageRows[0]?.id));
+    const sheetHadPrintedRows =
+      isSelectivePrint &&
+      isDataOnly &&
+      selectivePrintedSheets.has(p) &&
+      !(reprintSet && pageRows[0] && reprintSet.has(pageRows[0].id));
     if (showPageNumbers && !sheetHadPrintedRows) {
       const pageNumLabel = `Pag. ${startPageNumber + p}`;
       const fs = 5.6;
@@ -1432,7 +1738,9 @@ export function generateStatsPdf(stats, filterLabel = '') {
   }
   y -= 16;
 
-  const spRows = (stats.perSpecie || []).slice(0, 14);
+  const allSpecie = stats.perSpecie || [];
+  const hasMoreSpecie = allSpecie.length > 14;
+  const spRows = hasMoreSpecie ? allSpecie.slice(0, 13) : allSpecie.slice(0, 14);
   if (spRows.length === 0) {
     ops1.push(`BT /F1 8.5 Tf 42 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral('Nessun dato attivo nel periodo selezionato.')} Tj ET`);
     y -= 16;
@@ -1446,6 +1754,28 @@ export function generateStatsPdf(stats, filterLabel = '') {
     ops1.push(`BT /F1 7.8 Tf 455 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(s.ingressoCsmGrams) + ' Kg')} Tj ET`);
     ops1.push(`BT /F1 7.8 Tf 545 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(s.caliCsmGrams)} Kg (${s.percCaloCsm})`)} Tj ET`);
     ops1.push(`BT /F2 7.8 Tf 645 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(s.confezionatoCsmGrams) + ' Kg')} Tj ET`);
+    y -= 14;
+  }
+  if (hasMoreSpecie) {
+    const restSpecie = allSpecie.slice(13);
+    const restRicCdm = restSpecie.reduce((a, x) => a + (x.ricevutiCdmGrams || 0), 0);
+    const restCaliCdm = restSpecie.reduce((a, x) => a + (x.caliCdmGrams || 0), 0);
+    const restUscCdm = restSpecie.reduce((a, x) => a + (x.uscitaCdmGrams || 0), 0);
+    const restIngCsm = restSpecie.reduce((a, x) => a + (x.ingressoCsmGrams || 0), 0);
+    const restCaliCsm = restSpecie.reduce((a, x) => a + (x.caliCsmGrams || 0), 0);
+    const restConfCsm = restSpecie.reduce((a, x) => a + (x.confezionatoCsmGrams || 0), 0);
+    const percCdmRest = restRicCdm > 0 ? `${((restCaliCdm / restRicCdm) * 100).toFixed(1).replace('.', ',')}%` : '0%';
+    const percCsmRest = restIngCsm > 0 ? `${((restCaliCsm / restIngCsm) * 100).toFixed(1).replace('.', ',')}%` : '0%';
+    const refTotGrams = restUscCdm > 0 ? restUscCdm : restConfCsm > 0 ? restConfCsm : restRicCdm;
+    const sumLabel = `… e altre ${restSpecie.length} voci (totale ${formatGramsToIt(refTotGrams)} Kg)`;
+    ops1.push('0.22 0.28 0.36 rg');
+    ops1.push(`BT /F2 6.8 Tf 42 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(sumLabel)} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 180 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restRicCdm) + ' Kg')} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 265 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restCaliCdm)} Kg (${percCdmRest})`)} Tj ET`);
+    ops1.push(`BT /F2 7.6 Tf 365 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restUscCdm) + ' Kg')} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 455 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restIngCsm) + ' Kg')} Tj ET`);
+    ops1.push(`BT /F1 7.6 Tf 545 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restCaliCsm)} Kg (${percCsmRest})`)} Tj ET`);
+    ops1.push(`BT /F2 7.6 Tf 645 ${y.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(formatGramsToIt(restConfCsm) + ' Kg')} Tj ET`);
     y -= 14;
   }
 
@@ -1517,8 +1847,11 @@ export function generateStatsPdf(stats, filterLabel = '') {
     return str.length > maxLen ? `${str.slice(0, maxLen - 1).trimEnd()}...` : str;
   };
 
+  const allDest = stats.perDestinatario || [];
+  const hasMoreDest = allDest.length > 14;
+  const visibleDest = hasMoreDest ? allDest.slice(0, 13) : allDest.slice(0, 14);
   let yd = splitY - 15;
-  for (const d of (stats.perDestinatario || []).slice(0, 14)) {
+  for (const d of visibleDest) {
     if (yd < 38) break;
     ops2.push('0.08 0.10 0.14 rg');
     ops2.push(`BT /F1 7.3 Tf 42 ${yd.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(clipText(d.destinatario, 44))} Tj ET`);
@@ -1527,15 +1860,43 @@ export function generateStatsPdf(stats, filterLabel = '') {
     );
     yd -= 13;
   }
+  if (hasMoreDest && yd >= 25) {
+    const restDest = allDest.slice(13);
+    const restDestGrams = restDest.reduce((a, x) => a + (x.confezionatoGrams || 0), 0);
+    const restDestCount = restDest.reduce((a, x) => a + (x.spedizioniCount || 0), 0);
+    const destSumLabel = `… e altre ${restDest.length} voci (totale ${formatGramsToIt(restDestGrams)} Kg)`;
+    ops2.push('0.22 0.28 0.36 rg');
+    ops2.push(`BT /F2 7.2 Tf 42 ${yd.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(destSumLabel)} Tj ET`);
+    ops2.push(
+      `BT /F2 7.2 Tf 315 ${yd.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restDestGrams)} Kg (${restDestCount})`)} Tj ET`
+    );
+    yd -= 13;
+  }
 
+  const allZone = stats.perZona || [];
+  const hasMoreZone = allZone.length > 14;
+  const visibleZone = hasMoreZone ? allZone.slice(0, 13) : allZone.slice(0, 14);
   let yz = splitY - 15;
-  for (const z of (stats.perZona || []).slice(0, 14)) {
+  for (const z of visibleZone) {
     if (yz < 38) break;
     const zLbl = [z.zona, z.fornitore ? `(${z.fornitore})` : '', z.classe ? `[Cl.${z.classe}]` : ''].filter(Boolean).join(' ');
     ops2.push('0.08 0.10 0.14 rg');
     ops2.push(`BT /F1 7.3 Tf 431 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(clipText(zLbl, 45))} Tj ET`);
     ops2.push(
       `BT /F2 7.3 Tf 700 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(z.ricevutiGrams)} / ${formatGramsToIt(z.uscitaGrams)}`)} Tj ET`
+    );
+    yz -= 13;
+  }
+  if (hasMoreZone && yz >= 25) {
+    const restZone = allZone.slice(13);
+    const restZoneRic = restZone.reduce((a, x) => a + (x.ricevutiGrams || 0), 0);
+    const restZoneUsc = restZone.reduce((a, x) => a + (x.uscitaGrams || 0), 0);
+    const refZoneTot = restZoneUsc > 0 ? restZoneUsc : restZoneRic;
+    const zoneSumLabel = `… e altre ${restZone.length} voci (totale ${formatGramsToIt(refZoneTot)} Kg)`;
+    ops2.push('0.22 0.28 0.36 rg');
+    ops2.push(`BT /F2 7.2 Tf 431 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(zoneSumLabel)} Tj ET`);
+    ops2.push(
+      `BT /F2 7.2 Tf 700 ${yz.toFixed(2)} Td ${encodeWinAnsiPdfLiteral(`${formatGramsToIt(restZoneRic)} / ${formatGramsToIt(restZoneUsc)}`)} Tj ET`
     );
     yz -= 13;
   }

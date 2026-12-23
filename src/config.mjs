@@ -1,6 +1,10 @@
 import fs from 'fs';
 import path from 'path';
+import net from 'net';
 import { DEFAULT_DATA_DIR, atomicWriteText, atomicWriteTextSync } from './store.mjs';
+import { normalizeForzaturaPolicyConfig } from './forzatura.mjs';
+import { MAX_SAFE_KG } from './numbers.mjs';
+import { DEFAULT_PLAUSIBILITY_MAX_KG } from './validation.mjs';
 
 /**
  * Vincolo inderogabile 1: il bollo CE nell'ovale è sempre e solo "UE IT/41 CDM".
@@ -71,12 +75,31 @@ export function createDefaultConfig() {
       lanBindHost: '0.0.0.0',
       portaPreferita: 3456,
       richiediAutenticazione: false,
+      consentiHttpInChiaro: false,
       sessioneDurataOre: 12,
+      sessioneInattivitaMinuti: 30,
       https: {
         abilitato: false,
         certPath: '',
         keyPath: '',
       },
+    },
+    forzatura: {
+      ruoliAutorizzati: ['admin'],
+      doppioConsenso: {
+        abilitato: false,
+        minutiValidita: 10,
+      },
+    },
+    backup: {
+      intervalloIntradayMinuti: 10,
+      maxIntraday: 48,
+      maxGiornalieri: 30,
+      maxPreOperazione: 20,
+      cartellaEsterna: '',
+    },
+    validazione: {
+      sogliaPlausibilitaKg: DEFAULT_PLAUSIBILITY_MAX_KG,
     },
   };
 }
@@ -199,12 +222,32 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     ...(input?.rete?.https || {}),
   };
   const abilitaLan = Boolean(srcRete.abilitaLan);
+  const consentiHttpInChiaro = Boolean(srcRete.consentiHttpInChiaro);
   const lanBindHost = String(srcRete.lanBindHost || '0.0.0.0').trim() || '0.0.0.0';
   const portaPreferita = Number(srcRete.portaPreferita) || 3456;
   const sessioneDurataOre = Math.max(1, Math.min(168, Number(srcRete.sessioneDurataOre) || 12));
+  const rawIdleMin = Number(srcRete.sessioneInattivitaMinuti);
+  const sessioneInattivitaMinuti =
+    Number.isFinite(rawIdleMin) && rawIdleMin >= 1
+      ? Math.max(1, Math.min(1440, Math.round(rawIdleMin)))
+      : 30;
+  const httpsAbilitato = Boolean(srcHttps.abilitato);
+  const certPath = String(srcHttps.certPath ?? '').trim();
+  const keyPath = String(srcHttps.keyPath ?? '').trim();
 
   if (!Number.isInteger(portaPreferita) || portaPreferita < 1024 || portaPreferita > 65535) {
     errors['rete.portaPreferita'] = 'La porta di rete deve essere un intero compreso tra 1024 e 65535.';
+  }
+  if (net.isIP(lanBindHost) === 0) {
+    errors['rete.lanBindHost'] =
+      'Indirizzo IP di ascolto LAN non valido (usa 0.0.0.0 o un indirizzo IP valido della scheda di rete).';
+  }
+  if (httpsAbilitato && (!certPath || !keyPath)) {
+    errors['rete.https'] =
+      'Con HTTPS abilitato devi specificare sia il percorso del certificato TLS (certPath) sia quello della chiave privata (keyPath).';
+  } else if (abilitaLan && !httpsAbilitato && !consentiHttpInChiaro) {
+    errors['rete.https'] =
+      'In modalità LAN con autenticazione è obbligatorio abilitare HTTPS con certificato e chiave validi per proteggere password e sessioni in rete (salvo eccezione esplicita sconsigliata rete.consentiHttpInChiaro: true).';
   }
 
   const rete = {
@@ -213,12 +256,85 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     portaPreferita,
     // Se la LAN viene abilitata, l'autenticazione è obbligatoria per sicurezza
     richiediAutenticazione: abilitaLan ? true : Boolean(srcRete.richiediAutenticazione),
+    consentiHttpInChiaro,
     sessioneDurataOre,
+    sessioneInattivitaMinuti,
     https: {
-      abilitato: Boolean(srcHttps.abilitato),
-      certPath: String(srcHttps.certPath ?? '').trim(),
-      keyPath: String(srcHttps.keyPath ?? '').trim(),
+      abilitato: httpsAbilitato,
+      certPath,
+      keyPath,
     },
+  };
+
+  const forzatura = normalizeForzaturaPolicyConfig(
+    input?.forzatura,
+    baseConfig?.forzatura || defaults.forzatura
+  );
+
+  const srcBackup = {
+    ...defaults.backup,
+    ...(baseConfig?.backup || {}),
+    ...(input?.backup || {}),
+  };
+  const intervalloIntradayMinuti = Number(srcBackup.intervalloIntradayMinuti);
+  const maxIntraday = Number(srcBackup.maxIntraday);
+  const maxGiornalieri = Number(srcBackup.maxGiornalieri);
+  const maxPreOperazione = Number(srcBackup.maxPreOperazione);
+  const cartellaEsterna = String(srcBackup.cartellaEsterna ?? '').trim();
+
+  if (
+    !Number.isInteger(intervalloIntradayMinuti) ||
+    intervalloIntradayMinuti < 1 ||
+    intervalloIntradayMinuti > 1440
+  ) {
+    errors['backup.intervalloIntradayMinuti'] =
+      'L’intervallo minimo degli snapshot intraday deve essere un intero tra 1 e 1440 minuti.';
+  }
+  if (!Number.isInteger(maxIntraday) || maxIntraday < 1 || maxIntraday > 500) {
+    errors['backup.maxIntraday'] = 'Il numero massimo di snapshot intraday deve essere compreso tra 1 e 500.';
+  }
+  if (!Number.isInteger(maxGiornalieri) || maxGiornalieri < 1 || maxGiornalieri > 365) {
+    errors['backup.maxGiornalieri'] = 'Il numero massimo di backup giornalieri deve essere compreso tra 1 e 365.';
+  }
+  if (!Number.isInteger(maxPreOperazione) || maxPreOperazione < 1 || maxPreOperazione > 200) {
+    errors['backup.maxPreOperazione'] =
+      'Il numero massimo di backup pre-operazione deve essere compreso tra 1 e 200.';
+  }
+  if (cartellaEsterna.includes('\0') || cartellaEsterna.length > 512) {
+    errors['backup.cartellaEsterna'] = 'Percorso cartella di backup esterna non valido.';
+  }
+
+  const backup = {
+    intervalloIntradayMinuti: Number.isInteger(intervalloIntradayMinuti)
+      ? Math.max(1, Math.min(1440, intervalloIntradayMinuti))
+      : defaults.backup.intervalloIntradayMinuti,
+    maxIntraday: Number.isInteger(maxIntraday)
+      ? Math.max(1, Math.min(500, maxIntraday))
+      : defaults.backup.maxIntraday,
+    maxGiornalieri: Number.isInteger(maxGiornalieri)
+      ? Math.max(1, Math.min(365, maxGiornalieri))
+      : defaults.backup.maxGiornalieri,
+    maxPreOperazione: Number.isInteger(maxPreOperazione)
+      ? Math.max(1, Math.min(200, maxPreOperazione))
+      : defaults.backup.maxPreOperazione,
+    cartellaEsterna: cartellaEsterna.includes('\0') ? '' : cartellaEsterna.slice(0, 512),
+  };
+
+  const srcValidazione = {
+    ...defaults.validazione,
+    ...(baseConfig?.validazione || {}),
+    ...(input?.validazione || {}),
+  };
+  const rawSogliaPlaus = Number(srcValidazione.sogliaPlausibilitaKg);
+  if (!Number.isInteger(rawSogliaPlaus) || rawSogliaPlaus < 1 || rawSogliaPlaus > MAX_SAFE_KG) {
+    errors['validazione.sogliaPlausibilitaKg'] =
+      `La soglia di plausibilità per riga deve essere un intero compreso tra 1 e ${MAX_SAFE_KG} Kg.`;
+  }
+  const validazione = {
+    sogliaPlausibilitaKg:
+      Number.isInteger(rawSogliaPlaus) && rawSogliaPlaus >= 1 && rawSogliaPlaus <= MAX_SAFE_KG
+        ? rawSogliaPlaus
+        : defaults.validazione.sogliaPlausibilitaKg,
   };
 
   const config = {
@@ -232,6 +348,9 @@ export function validateAndNormalizeConfig(input = {}, baseConfig = createDefaul
     veterinario,
     registri,
     rete,
+    forzatura,
+    backup,
+    validazione,
   };
 
   return {

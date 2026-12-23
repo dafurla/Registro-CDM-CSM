@@ -7,6 +7,8 @@ import {
 } from '/shared/numbers.mjs';
 import {
   CELL_SPECS,
+  EDITABLE_ROW_FIELDS,
+  DEFAULT_PLAUSIBILITY_MAX_KG,
   validateAndNormalizeRow,
   suggestNextPartitaForYear,
   composeCdmNoteForPdf,
@@ -28,6 +30,7 @@ let previewOpen = true;
 let saveSettingsTimer = null;
 let previewTimer = null;
 const rowEditTimers = new Map();
+const pendingRowDraftEdits = new Map(); // rowId -> { [fieldKey]: typedValue } conservati in caso di 409/428
 
 let uiTablePage = 0;
 const UI_ROWS_PER_PAGE = 155; // 5 fogli da 31 righe per vista: fluido anche oltre 50.000 righe
@@ -40,7 +43,7 @@ let pendingStorno = null;
 let pendingGiacenzaAction = null;
 let currentIncPlan = null;
 let entryConfirmedAmbiguous = {};
-const unlockedPrintedRows = new Map(); // rowId -> password di forzatura verificata
+const unlockedPrintedRows = new Map(); // rowId -> { password, motivo } di forzatura verificati
 let pendingForzaturaTarget = null;
 let pendingPrintedLottoAction = null;
 let pendingReplacementContext = null;
@@ -91,23 +94,52 @@ function getCurrentOperatore() {
 
 function ensureOperatoreOrAsk() {
   let op = getCurrentOperatore();
-  if (!op) {
-    const entered = prompt('Inserisci il tuo nome (Operatore) per tracciare la registrazione:');
-    if (entered && entered.trim()) {
-      op = entered.trim();
-      localStorage.setItem('clam_operatore', op);
-      const inp = document.getElementById('operatoreInput');
-      if (inp) inp.value = op;
+  while (!op || op.length < 2 || /^operatore$/i.test(op)) {
+    const entered = prompt(
+      'Inserisci il tuo Nome e Cognome reale per tracciare la registrazione (il valore vuoto o generico "Operatore" non è consentito):'
+    );
+    if (!entered) return '';
+    const trimmed = entered.trim();
+    if (!trimmed || trimmed.length < 2 || /^operatore$/i.test(trimmed)) {
+      alert('Inserisci un nome operatore valido (almeno 2 caratteri, diverso da "Operatore").');
+      continue;
     }
+    op = trimmed;
+    localStorage.setItem('clam_operatore', op);
+    const inp = document.getElementById('operatoreInput');
+    if (inp) inp.value = op;
+    break;
   }
   return op;
 }
 
-function apiHeaders() {
+function apiHeaders(extra = {}) {
   const op = getCurrentOperatore();
-  const h = { 'Content-Type': 'application/json' };
+  const h = { 'Content-Type': 'application/json', ...extra };
   if (op) h['X-Operatore'] = encodeURIComponent(op);
   return h;
+}
+
+function pickEditableRowFields(type, row) {
+  const fields = EDITABLE_ROW_FIELDS[type === 'csm' ? 'csm' : 'cdm'] || [];
+  const out = {};
+  for (const k of fields) {
+    if (row && row[k] !== undefined) out[k] = row[k];
+  }
+  return out;
+}
+
+function apiRowHeaders(row, extra = {}) {
+  const ver = row?.rowVersion || 1;
+  return apiHeaders({ 'If-Match': `"${ver}"`, ...extra });
+}
+
+function isVersionConflictResponse(res, out) {
+  return (
+    (res.status === 409 && out?.code === 'CONFLITTO_VERSIONE') ||
+    res.status === 428 ||
+    out?.code === 'VERSIONE_RICHIESTA'
+  );
 }
 
 function showToast(msg) {
@@ -186,6 +218,7 @@ function syncHeaderBrandAndUser() {
   const opInput = document.getElementById('operatoreInput');
   const opLabel = document.getElementById('operatoreLabel');
   const logoutBtn = document.getElementById('btnLogout');
+  const changePwdBtn = document.getElementById('btnOpenChangePassword');
   if (appState?.authEnabled && appState?.currentUser) {
     if (opLabel) opLabel.textContent = `🔐 ${appState.currentUser.ruoloLabel}:`;
     if (opInput) {
@@ -193,6 +226,10 @@ function syncHeaderBrandAndUser() {
       opInput.readOnly = true;
     }
     logoutBtn?.classList.remove('hidden');
+    changePwdBtn?.classList.remove('hidden');
+    if (appState.currentUser.mustChangePassword) {
+      openChangePasswordModal(true);
+    }
   } else {
     if (opLabel) opLabel.textContent = '👤 Operatore:';
     if (opInput) {
@@ -200,7 +237,24 @@ function syncHeaderBrandAndUser() {
       if (!opInput.value) opInput.value = localStorage.getItem('clam_operatore') || '';
     }
     logoutBtn?.classList.add('hidden');
+    changePwdBtn?.classList.add('hidden');
   }
+}
+
+function openChangePasswordModal(mandatory = false) {
+  const modal = document.getElementById('modalChangePassword');
+  if (!modal) return;
+  document.getElementById('changePwdTitle').textContent = mandatory
+    ? '🛡️ Cambio Password Obbligatorio al Primo Accesso'
+    : '🔑 Cambio Password Personale';
+  document.getElementById('changePwdDesc').textContent = mandatory
+    ? 'La tua password è stata reimpostata da un Amministratore: imposta subito una nuova password personale (minimo 12 caratteri) per proseguire.'
+    : 'Inserisci la password attuale e scegli una nuova password personale (minimo 12 caratteri, diversa da username e nome).';
+  document.getElementById('btnCancelChangePwd')?.classList.toggle('hidden', mandatory);
+  document.getElementById('curPwdInput').value = '';
+  document.getElementById('newPwdInput').value = '';
+  document.getElementById('changePwdErrorMsg')?.classList.add('hidden');
+  modal.classList.remove('hidden');
 }
 
 async function checkAuthAndPromptIfNeeded() {
@@ -215,7 +269,7 @@ async function checkAuthAndPromptIfNeeded() {
     ? '🛡️ Configura Primo Utente Amministratore'
     : '🔐 Accesso Registri C.L.A.M. Soc. Coop.';
   document.getElementById('authModalDesc').textContent = authBootstrapMode
-    ? 'La modalità multi-postazione / autenticazione è attiva. Crea il primo account Amministratore (password minimo 8 caratteri).'
+    ? 'La modalità multi-postazione / autenticazione è attiva. Crea il primo account Amministratore (password minimo 12 caratteri).'
     : 'Inserisci username e password assegnati per accedere ai registri.';
   document.getElementById('authFullNameGroup')?.classList.toggle('hidden', !authBootstrapMode);
   document.getElementById('btnSubmitAuth').textContent = authBootstrapMode
@@ -239,6 +293,9 @@ async function init() {
   appState = await res.json();
   syncHeaderBrandAndUser();
   refreshDatalists();
+  if (appState?.firstRunWizardNeeded) {
+    document.getElementById('modalFirstRunWizard')?.classList.remove('hidden');
+  }
   renderAll();
   schedulePreviewUpdate(true);
 }
@@ -333,7 +390,64 @@ function recomputeLocalQuadratura() {
   return appState.quadratura;
 }
 
+// B3: Applica in locale i delta di riga restituiti dalle API di mutazione senza riscaricare l'intero array (50.000+ righe)
+function applyLocalRowUpsert(type, row, targetIndex = null) {
+  if (!appState || !row) return;
+  const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+  if (!Array.isArray(appState[listKey])) appState[listKey] = [];
+  const arr = appState[listKey];
+  const existingIdx = arr.findIndex((r) => r.id === row.id);
+  if (existingIdx !== -1) {
+    Object.assign(arr[existingIdx], row);
+  } else if (Number.isInteger(targetIndex) && targetIndex >= 0 && targetIndex <= arr.length) {
+    arr.splice(targetIndex, 0, row);
+  } else {
+    arr.push(row);
+  }
+  if (row.specie && Array.isArray(appState.specie) && !appState.specie.includes(row.specie)) {
+    appState.specie.push(row.specie);
+  }
+  if (type === 'csm' && row.destinatario && Array.isArray(appState.destinatari) && !appState.destinatari.includes(row.destinatario)) {
+    appState.destinatari.push(row.destinatario);
+  }
+}
+
+function applyLocalRowDelete(type, deletedId, deletedIndex = null) {
+  if (!appState) return;
+  const listKey = type === 'cdm' ? 'cdmRows' : 'csmRows';
+  const arr = appState[listKey];
+  if (!Array.isArray(arr)) return;
+  const idx =
+    Number.isInteger(deletedIndex) && arr[deletedIndex]?.id === deletedId
+      ? deletedIndex
+      : arr.findIndex((r) => r.id === deletedId);
+  if (idx !== -1) {
+    arr.splice(idx, 1);
+  }
+}
+
+function applyLocalPrintConfirm(type, markedRows = []) {
+  if (!appState || !Array.isArray(markedRows)) return;
+  for (const item of markedRows) {
+    if (item?.row) {
+      applyLocalRowUpsert(type, item.row, item.rowIndex);
+    }
+  }
+}
+
 function renderSystemAlert() {
+  const unauthBanner = document.getElementById('unauthenticatedBanner');
+  if (unauthBanner) {
+    unauthBanner.classList.toggle('hidden', Boolean(appState?.authEnabled));
+  }
+  const demoBanner = document.getElementById('demoModeBanner');
+  if (demoBanner) {
+    demoBanner.classList.toggle('hidden', !appState?.demoMode);
+  }
+  const lanBanner = document.getElementById('lanCleartextBanner');
+  if (lanBanner) {
+    lanBanner.classList.toggle('hidden', !appState?.insecureHttpLan);
+  }
   const banner = document.getElementById('systemAlertBanner');
   const txt = document.getElementById('systemAlertText');
   const ackBtn = document.getElementById('btnAckSystemAlert');
@@ -596,6 +710,7 @@ function renderEntryFieldFeedback(type, formEl, showRequiredErrors = false) {
   const res = validateAndNormalizeRow(type, candidate, rows, {
     consentiDateFuture: Boolean(appState.settings?.general?.consentiDateFuture),
     confirmedAmbiguous: entryConfirmedAmbiguous,
+    sogliaPlausibilitaKg: appState.config?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
   });
 
   const allKeys = [
@@ -1140,6 +1255,11 @@ function renderRegisterTable(type) {
       if (f.bold) classes.push('bold');
       if (isHit) classes.push('input-search-hit');
 
+      const fuoriSeqBadge =
+        f.key === 'partita' && row.fuoriSequenza
+          ? `<div style="font-size:10px;color:#b45309;font-weight:700;margin-top:2px;" title="Riga accodata dopo righe già stampate del volume per preservare gli slot fisici del prestampato A3">⚠️ Fuori seq.</div>`
+          : '';
+
       cellsParts.push(`
         <td style="min-width:${f.width || '75px'}" class="${isHit ? 'cell-search-hit' : ''}" ${f.key === 'note' ? 'data-col-note="1"' : ''} ${extraHint ? `title="${escapeHtml(extraHint)}"` : ''}>
           <input
@@ -1152,6 +1272,7 @@ function renderRegisterTable(type) {
             ${rowLocked || f.readonly ? 'readonly' : ''}
             ${isCancelled ? 'disabled' : ''}
           />
+          ${fuoriSeqBadge}
           ${isHit ? `<div class="cell-hit-preview">${hitPreviewHtml}</div>` : ''}
         </td>
       `);
@@ -1518,6 +1639,12 @@ function renderConfigSection() {
     document.getElementById('cfgReteBindHost').value = cfg.rete.lanBindHost || '0.0.0.0';
     document.getElementById('cfgRetePorta').value = cfg.rete.portaPreferita || 3456;
     document.getElementById('cfgReteOreSessione').value = cfg.rete.sessioneDurataOre || 12;
+    const httpsChk = document.getElementById('cfgHttpsAbilitato');
+    const certInp = document.getElementById('cfgHttpsCertPath');
+    const keyInp = document.getElementById('cfgHttpsKeyPath');
+    if (httpsChk) httpsChk.checked = Boolean(cfg.rete.https?.abilitato);
+    if (certInp) certInp.value = cfg.rete.https?.certPath || '';
+    if (keyInp) keyInp.value = cfg.rete.https?.keyPath || '';
   }
 
   // 3.5 Profili stampante locali di questa postazione
@@ -1542,6 +1669,20 @@ function renderConfigSection() {
   }
 
   renderUsersManageList();
+
+  const forzCurInp = document.getElementById('forzaturaCurrentPwdCfg');
+  const forzBtn = document.getElementById('btnSaveForzaturaUnlock');
+  const forzStatusEl = document.getElementById('forzaturaSetupStatusText');
+  if (forzCurInp && forzBtn && forzStatusEl) {
+    const isCfg = Boolean(appState?.forzaturaConfigured);
+    forzCurInp.classList.toggle('hidden', !isCfg);
+    forzBtn.textContent = isCfg ? '🔄 Aggiorna Credenziale' : '🔐 Configura Credenziale';
+    forzStatusEl.textContent = appState?.authEnabled
+      ? 'Autenticazione utenti attiva: ogni forzatura richiede la riautenticazione (password personale) di un utente con ruolo Amministratore.'
+      : isCfg
+        ? 'Credenziale amministrativa di sblocco configurata (hash scrypt). Per sostituirla inserisci quella attuale e la nuova (min. 12 caratteri).'
+        : 'Forzatura attualmente DISABILITATA: imposta una credenziale amministrativa di sblocco (minimo 12 caratteri) per autorizzare interventi eccezionali tracciati.';
+  }
 
   const chkFuture = document.getElementById('chkConsentiDateFuture');
   if (chkFuture) chkFuture.checked = Boolean(appState.settings?.general?.consentiDateFuture);
@@ -1806,12 +1947,37 @@ async function refreshPdfTruncationWarnings(type) {
       banner.textContent = '';
     } else {
       banner.classList.remove('hidden');
-      const first = warns
-        .slice(0, 3)
-        .map((w) => `Partita ${w.partita} (${w.colonna})`)
-        .join(', ');
-      banner.textContent =
-        `⚠️ Avviso prima della stampa: ${warns.length} cella/e superano le 2 righe a 7 pt e vengono troncate con "…" (${first}${warns.length > 3 ? '...' : ''}).`;
+      const truncWarns = warns.filter(
+        (w) => w.tipo === 'CELLA_TRONCATA' || (!w.tipo && w.stampato)
+      );
+      const winAnsiWarns = warns.filter((w) => w.tipo === 'CARATTERI_NON_WINANSI');
+      const seqWarns = warns.filter((w) => w.tipo === 'FUORI_SEQUENZA');
+      const parts = [];
+      if (truncWarns.length > 0) {
+        const first = truncWarns
+          .slice(0, 3)
+          .map((w) => `Partita ${w.partita} (${w.colonna})`)
+          .join(', ');
+        parts.push(
+          `${truncWarns.length} cella/e superano le 2 righe a 7 pt e vengono troncate con "…" (${first}${truncWarns.length > 3 ? '...' : ''})`
+        );
+      }
+      if (winAnsiWarns.length > 0) {
+        const firstWin = winAnsiWarns
+          .slice(0, 3)
+          .map((w) => w.messaggio || `Partita ${w.partita} (${w.colonna})`)
+          .join(', ');
+        parts.push(
+          `${winAnsiWarns.length} cella/e contengono caratteri fuori codifica PDF WinAnsi (${firstWin}${winAnsiWarns.length > 3 ? '...' : ''})`
+        );
+      }
+      if (seqWarns.length > 0) {
+        const seqPartite = [...new Set(seqWarns.map((w) => w.partita))].join(', ');
+        parts.push(
+          `${seqWarns.length} riga/e accodata/e fuori sequenza dopo righe già stampate (Lotto/Partita: ${seqPartite})`
+        );
+      }
+      banner.textContent = `⚠️ Avviso prima della stampa: ${parts.join(' — ')}.`;
     }
     return warns;
   } catch {
@@ -1925,8 +2091,14 @@ async function refreshIncrementalPrintModalView() {
   if (warnOut.warnings?.length) {
     truncAlert.classList.remove('hidden');
     truncAlert.textContent =
-      `⚠️ Attenzione: ${warnOut.warnings.length} cella/e vengono troncate con "…" oltre il limite di 7 pt: ` +
-      warnOut.warnings.map((w) => `Partita ${w.partita} (${w.colonna}: "${w.stampato}")`).join('; ');
+      `⚠️ Attenzione prima della stampa: ` +
+      warnOut.warnings
+        .map((w) =>
+          w.tipo === 'FUORI_SEQUENZA' || w.tipo === 'CARATTERI_NON_WINANSI'
+            ? w.messaggio || `Partita ${w.partita} (${w.colonna})`
+            : `Partita ${w.partita} (${w.colonna} troncata con "…": "${w.stampato}")`
+        )
+        .join('; ');
   } else {
     truncAlert.classList.add('hidden');
   }
@@ -1943,15 +2115,26 @@ function openForzaturaClamModal(type, row, onUnlocked = null) {
   pendingForzaturaTarget = { type, row, onUnlocked };
   document.getElementById('forzaturaRowDesc').textContent =
     `Registro ${type.toUpperCase()} — Partita / Lotto "${row.partita}" (${row.specie || ''} — ${row.quantitaIngresso || 0} Kg).`;
+  const motInp = document.getElementById('forzaturaMotivoInput');
   const pwdInp = document.getElementById('forzaturaPasswordInput');
+  if (motInp) motInp.value = '';
   pwdInp.value = '';
-  document.getElementById('forzaturaErrorMsg').classList.add('hidden');
+  const errEl = document.getElementById('forzaturaErrorMsg');
+  if (!appState?.authEnabled && !appState?.forzaturaConfigured) {
+    errEl.textContent =
+      'Forzatura disabilitata: imposta prima la credenziale amministrativa di sblocco in Impostazioni → Sicurezza.';
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.classList.add('hidden');
+  }
   document.getElementById('modalForzaturaClam').classList.remove('hidden');
-  setTimeout(() => pwdInp.focus(), 40);
+  setTimeout(() => (motInp || pwdInp).focus(), 40);
 }
 
 function closeForzaturaClamModal() {
   pendingForzaturaTarget = null;
+  const motInp = document.getElementById('forzaturaMotivoInput');
+  if (motInp) motInp.value = '';
   document.getElementById('forzaturaPasswordInput').value = '';
   document.getElementById('modalForzaturaClam').classList.add('hidden');
 }
@@ -1968,14 +2151,14 @@ function closeConfirmPrintedLottoModal() {
   document.getElementById('modalConfirmPrintedLotto').classList.add('hidden');
 }
 
-async function executeDeleteOrReplaceRow(type, row, { isReplace = false, forcedPassword = '' } = {}) {
+async function executeDeleteOrReplaceRow(type, row, { isReplace = false, forcedAuth = null } = {}) {
   const operatore = ensureOperatoreOrAsk();
   if (!operatore) return;
 
-  const pwd = forcedPassword || unlockedPrintedRows.get(row.id) || '';
-  if (row.stampata && !pwd) {
-    openForzaturaClamModal(type, row, async (verifiedPwd) => {
-      await executeDeleteOrReplaceRow(type, row, { isReplace, forcedPassword: verifiedPwd });
+  const unlockInfo = forcedAuth || unlockedPrintedRows.get(row.id) || null;
+  if (row.stampata && !unlockInfo?.password) {
+    openForzaturaClamModal(type, row, async (verifiedInfo) => {
+      await executeDeleteOrReplaceRow(type, row, { isReplace, forcedAuth: verifiedInfo });
     });
     return;
   }
@@ -1985,28 +2168,34 @@ async function executeDeleteOrReplaceRow(type, row, { isReplace = false, forcedP
     : `Confermi l’eliminazione definitiva della riga "${row.partita}" (${row.specie || ''} — ${row.quantitaIngresso || 0} Kg) dal Registro ${type.toUpperCase()}?`;
   if (!confirm(confirmMsg)) return;
 
+  const currentVer = row.rowVersion || 1;
   const res = await fetch(`/api/rows/${type}/${row.id}`, {
     method: 'DELETE',
-    headers: apiHeaders(),
+    headers: apiRowHeaders(row),
     body: JSON.stringify({
       operatore,
       perSostituzione: isReplace,
-      expectedVersion: row.rowVersion,
-      _passwordForzatura: pwd || undefined,
+      expectedVersion: currentVer,
+      ...(unlockInfo?.password
+        ? {
+            _passwordForzatura: unlockInfo.password,
+            motivo: unlockInfo.motivo,
+          }
+        : {}),
     }),
   });
   const out = await res.json();
 
   if (res.status === 409 && out.code === 'RIGA_STAMPATA_UFFICIALE') {
     unlockedPrintedRows.delete(row.id);
-    openForzaturaClamModal(type, row, async (verifiedPwd) => {
-      await executeDeleteOrReplaceRow(type, row, { isReplace, forcedPassword: verifiedPwd });
+    openForzaturaClamModal(type, row, async (verifiedInfo) => {
+      await executeDeleteOrReplaceRow(type, row, { isReplace, forcedAuth: verifiedInfo });
     });
     return;
   }
 
-  if (res.status === 409 && out.code === 'CONFLITTO_VERSIONE') {
-    showToast(`⚠️ ${out.error}`);
+  if (isVersionConflictResponse(res, out)) {
+    showToast(`⚠️ ${out.error || 'La riga è stata aggiornata da un altro operatore: stato ricaricato.'}`);
     await reloadFullState();
     return;
   }
@@ -2017,10 +2206,9 @@ async function executeDeleteOrReplaceRow(type, row, { isReplace = false, forcedP
   }
 
   unlockedPrintedRows.delete(row.id);
-  if (type === 'cdm') appState.cdmRows = out.rows;
-  else appState.csmRows = out.rows;
+  applyLocalRowDelete(type, out.deletedRow?.id || row.id, out.deletedIndex);
   if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
-  if (out.quadratura) appState.quadratura = out.quadratura;
+  recomputeLocalQuadratura();
 
   refreshDatalists();
   renderAll();
@@ -2039,7 +2227,16 @@ function openForzaGiacenzaModal(message, onConfirm) {
   document.getElementById('forzaGiacenzaDesc').textContent = message;
   document.getElementById('forzaOperatore').value = getCurrentOperatore();
   document.getElementById('forzaMotivo').value = '';
-  document.getElementById('forzaErrorMsg').classList.add('hidden');
+  const pwdEl = document.getElementById('forzaPasswordInput');
+  if (pwdEl) pwdEl.value = '';
+  const errEl = document.getElementById('forzaErrorMsg');
+  if (!appState?.authEnabled && !appState?.forzaturaConfigured) {
+    errEl.textContent =
+      'Forzatura disabilitata: imposta prima la credenziale amministrativa di sblocco in Impostazioni → Sicurezza.';
+    errEl.classList.remove('hidden');
+  } else {
+    errEl.classList.add('hidden');
+  }
   document.getElementById('modalForzaGiacenza').classList.remove('hidden');
 }
 
@@ -2369,8 +2566,19 @@ async function renderSystemSection() {
           <strong style="font-size:12px;">${escapeHtml(s.dataDir)}</strong>
         </div>
         <div class="sys-stat-item">
-          <span>Ultimo Backup (${s.backupsCount} disponibili)</span>
+          <span>Ultimo Backup Locale (${s.backupsCount} disponibili)</span>
           <strong style="font-size:12px;">${escapeHtml(lastBk)}</strong>
+        </div>
+        <div class="sys-stat-item">
+          <span>Ultima Copia Esterna Verificata</span>
+          <strong style="font-size:12px;${s.externalBackupWarning ? 'color:#b45309;' : ''}">
+            ${
+              s.lastExternalBackupAt
+                ? escapeHtml(new Date(s.lastExternalBackupAt).toLocaleString('it-IT'))
+                : 'Mai eseguita'
+            }
+            ${s.externalBackupWarning ? `<br><span style="font-weight:500;">⚠️ ${escapeHtml(s.externalBackupWarning)}</span>` : ''}
+          </strong>
         </div>
         <div class="sys-stat-item">
           <span>Esito Ultimo Controllo Integrità</span>
@@ -2429,8 +2637,25 @@ async function requestBackupPreview(payload) {
       <div><strong>Righe CSM nel backup:</strong><br/><strong>${p.csmTotal}</strong> totali (${p.csmActive} attive, ${p.csmCancelled} annullate)</div>
     </div>
     <p class="muted" style="margin:0 0 10px;color:#78350f;">
-      ⚠️ Confermando il ripristino, lo stato attuale verrà prima salvato in automatico in <code>data/backup/pre_ripristino_*.json</code> e l'operazione verrà tracciata nel registro di Audit.
+      ⚠️ Confermando il ripristino, lo stato attuale verrà prima salvato in automatico in <code>data/backup/pre_ripristino_*.json</code> e l'operazione verrà tracciata con hash SHA-256 nel registro di Audit.
     </p>
+    ${
+      p.affectedPrintedRowsCount > 0
+        ? `<div class="field-msg error" style="margin-bottom:8px;">
+            🚨 <strong>Attenzione:</strong> questo backup rimuove o modifica <strong>${p.affectedPrintedRowsCount}</strong> righe già stampate sul registro ufficiale. È obbligatoria una motivazione dettagliata di forzatura (almeno 15 caratteri).
+           </div>`
+        : ''
+    }
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-bottom:10px;">
+      <div class="field-group">
+        <label for="restoreReauthPassword">Credenziale Amministratore / Sblocco *</label>
+        <input type="password" id="restoreReauthPassword" autocomplete="off" placeholder="Inserisci password per autorizzare il ripristino..." />
+      </div>
+      <div class="field-group ${p.affectedPrintedRowsCount > 0 ? '' : 'hidden'}" id="restoreForceMotivoGroup">
+        <label for="restoreForceMotivo">Motivo forzatura righe stampate (min. 15 car.) *</label>
+        <input type="text" id="restoreForceMotivo" minlength="15" placeholder="Motivazione obbligatoria per modifica/rimozione righe stampate..." />
+      </div>
+    </div>
     <div style="display:flex;gap:8px;justify-content:flex-end;">
       <button type="button" class="btn btn-sm btn-ghost" id="btnCancelGuidedRestore">Annulla</button>
       <button type="button" class="btn btn-sm btn-danger-solid" id="btnConfirmGuidedRestore">
@@ -2449,12 +2674,31 @@ async function requestBackupPreview(payload) {
     if (!pendingGuidedBackup) return;
     const operatore = ensureOperatoreOrAsk();
     if (!operatore) return;
+    const pwd = document.getElementById('restoreReauthPassword')?.value || '';
+    const mot = (document.getElementById('restoreForceMotivo')?.value || '').trim();
+    if (!pwd) {
+      showToast('⚠️ Inserisci la credenziale amministrativa per autorizzare il ripristino.');
+      return;
+    }
     const restoreRes = await fetch('/api/restore-backup', {
       method: 'POST',
       headers: apiHeaders(),
-      body: JSON.stringify({ ...pendingGuidedBackup, confirmed: true, operatore }),
+      body: JSON.stringify({
+        ...pendingGuidedBackup,
+        confirmed: true,
+        operatore,
+        _passwordForzatura: pwd,
+        ...(p.affectedPrintedRowsCount > 0 || mot
+          ? { _forzaStampata: true, _motivoForzatura: mot }
+          : {}),
+      }),
     });
     const restoreOut = await restoreRes.json();
+    if (restoreRes.status === 409 && restoreOut.code === 'RIPRISTINO_ALTERA_RIGHE_STAMPATE') {
+      document.getElementById('restoreForceMotivoGroup')?.classList.remove('hidden');
+      showToast(`⚠️ ${restoreOut.error}`);
+      return;
+    }
     if (!restoreRes.ok || !restoreOut.ok) {
       showToast(`⚠️ ${restoreOut.error || 'Errore durante il ripristino'}`);
       return;
@@ -2597,7 +2841,7 @@ function closeVenditeCdmModal() {
   document.getElementById('modalVenditeCdm').classList.add('hidden');
 }
 
-function renderVenditeCdmModalContent() {
+function renderVenditeCdmModalContent({ preserveForm = false } = {}) {
   if (!activeVenditeCdmRowId) return;
   const row = appState.cdmRows.find((r) => r.id === activeVenditeCdmRowId);
   if (!row) return;
@@ -2627,11 +2871,13 @@ function renderVenditeCdmModalContent() {
     </div>
   `;
 
-  document.getElementById('saleData').value = row.data || getLocalTodayYmd();
-  document.getElementById('saleQuantita').value = dispGrams > 0 ? formatGramsToIt(dispGrams) : '';
-  document.getElementById('saleNumDoc').value = '';
-  document.getElementById('saleDestinatario').value = '';
-  document.getElementById('saleErrorMsg').classList.add('hidden');
+  if (!preserveForm) {
+    document.getElementById('saleData').value = row.data || getLocalTodayYmd();
+    document.getElementById('saleQuantita').value = dispGrams > 0 ? formatGramsToIt(dispGrams) : '';
+    document.getElementById('saleNumDoc').value = '';
+    document.getElementById('saleDestinatario').value = '';
+    document.getElementById('saleErrorMsg').classList.add('hidden');
+  }
 
   const sales = Array.isArray(row.venditeDirette) ? row.venditeDirette : [];
   const linkedCsm = (appState.csmRows || []).filter(
@@ -2673,29 +2919,44 @@ function renderVenditeCdmModalContent() {
   listWrap.querySelectorAll('[data-del-cdm-sale]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const saleId = btn.dataset.delCdmSale;
-      const doRemove = async (forcedPwd = '') => {
-        const pwd = forcedPwd || unlockedPrintedRows.get(row.id) || '';
-        const res = await fetch(`/api/rows/cdm/${encodeURIComponent(row.id)}/vendite/${encodeURIComponent(saleId)}`, {
+      const doRemove = async (forcedInfo = null) => {
+        const freshRow = (appState?.cdmRows || []).find((r) => r.id === row.id) || row;
+        const unlockInfo = forcedInfo || unlockedPrintedRows.get(freshRow.id) || null;
+        const operatore = ensureOperatoreOrAsk();
+        if (!operatore) return;
+        const res = await fetch(`/api/rows/cdm/${encodeURIComponent(freshRow.id)}/vendite/${encodeURIComponent(saleId)}`, {
           method: 'DELETE',
-          headers: apiHeaders(),
+          headers: apiRowHeaders(freshRow),
           body: JSON.stringify({
-            operatore: getCurrentOperatore() || 'Operatore',
-            ...(pwd ? { _passwordForzatura: pwd } : {}),
+            operatore,
+            expectedVersion: freshRow.rowVersion || 1,
+            ...(unlockInfo?.password
+              ? {
+                  _passwordForzatura: unlockInfo.password,
+                  _motivoForzaturaStampata: unlockInfo.motivo,
+                }
+              : {}),
           }),
         });
         const out = await res.json();
         if (res.status === 409 && out.code === 'RIGA_STAMPATA_UFFICIALE') {
-          openForzaturaClamModal('cdm', row, async (verifiedPwd) => {
-            await doRemove(verifiedPwd);
+          openForzaturaClamModal('cdm', freshRow, async (verifiedInfo) => {
+            await doRemove(verifiedInfo);
           });
+          return;
+        }
+        if (isVersionConflictResponse(res, out)) {
+          showToast(`⚠️ ${out.error || 'Partita aggiornata da un altro operatore: elenco ricaricato.'}`);
+          await reloadFullState();
+          renderVenditeCdmModalContent({ preserveForm: true });
           return;
         }
         if (!res.ok || !out.ok) {
           showToast(`⚠️ ${out.error || 'Impossibile rimuovere lo scarico'}`);
           return;
         }
-        appState.cdmRows = out.rows;
-        if (out.quadratura) appState.quadratura = out.quadratura;
+        applyLocalRowUpsert('cdm', out.row, out.rowIndex);
+        recomputeLocalQuadratura();
         renderAll();
         renderVenditeCdmModalContent();
         schedulePreviewUpdate(true);
@@ -2760,12 +3021,13 @@ async function submitNewRowRequest(type, payload) {
   }
 
   if (res.status === 409 && out.code === 'GIACENZA_SUPERATA') {
-    openForzaGiacenzaModal(out.error, async ({ operatore, motivo }) => {
+    openForzaGiacenzaModal(out.error, async ({ operatore, motivo, password }) => {
       await submitNewRowRequest(type, {
         ...payload,
         operatore,
         _forzaGiacenza: true,
         _motivoForzatura: motivo,
+        _passwordForzatura: password,
       });
     });
     return false;
@@ -2777,15 +3039,22 @@ async function submitNewRowRequest(type, payload) {
   }
 
   pendingReplacementContext = null;
-  const stateRes = await fetch('/api/state');
-  appState = await stateRes.json();
+  applyLocalRowUpsert(type, out.row, out.rowIndex);
+  if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
+  recomputeLocalQuadratura();
 
   refreshDatalists();
   renderAll();
   schedulePreviewUpdate(true);
 
   if (out.queuedToExistingLotto) {
-    showToast(`✓ Riga aggiunta e accodata al Lotto / Partita ${out.row.partita} (${type.toUpperCase()})!`);
+    if (out.row?.fuoriSequenza) {
+      showToast(
+        `⚠️ Riga "${out.row.partita}" accodata dopo l'ultima riga già stampata del volume (fuori sequenza logica) per preservare gli slot fisici!`
+      );
+    } else {
+      showToast(`✓ Riga aggiunta e accodata al Lotto / Partita ${out.row.partita} (${type.toUpperCase()})!`);
+    }
   } else {
     const warnMsgs = Object.values(out.warnings || {});
     if (warnMsgs.length > 0) {
@@ -2866,6 +3135,12 @@ async function saveFullConfigFromUi() {
       lanBindHost: document.getElementById('cfgReteBindHost').value.trim() || '0.0.0.0',
       portaPreferita: Number(document.getElementById('cfgRetePorta').value) || 3456,
       sessioneDurataOre: Number(document.getElementById('cfgReteOreSessione').value) || 12,
+      https: {
+        ...(appState.config?.rete?.https || {}),
+        abilitato: Boolean(document.getElementById('cfgHttpsAbilitato')?.checked),
+        certPath: (document.getElementById('cfgHttpsCertPath')?.value || '').trim(),
+        keyPath: (document.getElementById('cfgHttpsKeyPath')?.value || '').trim(),
+      },
     },
   };
 
@@ -3009,8 +3284,7 @@ function bindGlobalEvents() {
     const out = await res.json();
     if (res.ok && out.ok) {
       currentIncPlan.targetRowIds.forEach((rid) => unlockedPrintedRows.delete(rid));
-      if (t === 'cdm') appState.cdmRows = out.rows;
-      else appState.csmRows = out.rows;
+      applyLocalPrintConfirm(t, out.markedRows);
       document.getElementById('modalIncrementalPrint').classList.add('hidden');
       renderAll();
       showToast(`✓ ${out.markedCount} righe confermate come STAMPATE SU REGISTRO UFFICIALE (modifiche bloccate)!`);
@@ -3076,6 +3350,12 @@ function bindGlobalEvents() {
 
     const key = inp.dataset.key;
     row[key] = inp.value;
+    let draftMap = pendingRowDraftEdits.get(rowId);
+    if (!draftMap) {
+      draftMap = {};
+      pendingRowDraftEdits.set(rowId, draftMap);
+    }
+    draftMap[key] = inp.value;
 
     if (key === 'quantitaIngresso' || key === 'caliMorie') {
       const qInRes = parseKgToGrams(row.quantitaIngresso, { allowEmpty: false, allowZero: false });
@@ -3096,6 +3376,7 @@ function bindGlobalEvents() {
     const localVal = validateAndNormalizeRow(type, row, rows, {
       excludeRowId: rowId,
       consentiDateFuture: Boolean(appState.settings?.general?.consentiDateFuture),
+      sogliaPlausibilitaKg: appState.config?.validazione?.sogliaPlausibilitaKg ?? DEFAULT_PLAUSIBILITY_MAX_KG,
     });
     inp.classList.toggle('input-invalid', Boolean(localVal.errors[key]));
     inp.title = localVal.errors[key] || localVal.warnings[key] || '';
@@ -3107,49 +3388,95 @@ function bindGlobalEvents() {
     rowEditTimers.set(
       rowId,
       setTimeout(async () => {
-        const operatore = getCurrentOperatore() || 'Operatore';
+        const operatore = ensureOperatoreOrAsk();
+        if (!operatore) {
+          setSaveStatus('Operatore richiesto', '#fca5a5');
+          return;
+        }
         const sendUpdate = async (extra = {}) => {
-          const forcedPwd = unlockedPrintedRows.get(rowId);
+          const unlockInfo = unlockedPrintedRows.get(rowId);
+          const currentVer = row.rowVersion || 1;
           const res = await fetch(`/api/rows/${type}/${rowId}`, {
             method: 'PUT',
-            headers: apiHeaders(),
+            headers: apiRowHeaders(row),
             body: JSON.stringify({
-              ...row,
+              ...pickEditableRowFields(type, row),
               operatore,
-              expectedVersion: row.rowVersion,
-              ...(forcedPwd ? { _passwordForzatura: forcedPwd } : {}),
+              expectedVersion: currentVer,
+              ...(unlockInfo?.password
+                ? {
+                    _passwordForzatura: unlockInfo.password,
+                    _motivoForzaturaStampata: unlockInfo.motivo,
+                  }
+                : {}),
               ...extra,
             }),
           });
           const out = await res.json();
           if (res.status === 409 && out.code === 'RIGA_STAMPATA_UFFICIALE') {
             unlockedPrintedRows.delete(rowId);
-            setSaveStatus('⚠ Password Forzatura richiesta', '#fca5a5');
-            openForzaturaClamModal(type, row, async (verifiedPwd) => {
-              await sendUpdate({ _passwordForzatura: verifiedPwd });
+            setSaveStatus('⚠ Autorizzazione Forzatura richiesta', '#fca5a5');
+            openForzaturaClamModal(type, row, async (verifiedInfo) => {
+              await sendUpdate({
+                _passwordForzatura: verifiedInfo.password,
+                _motivoForzaturaStampata: verifiedInfo.motivo,
+              });
             });
             return;
           }
-          if (res.status === 409 && out.code === 'CONFLITTO_VERSIONE') {
-            setSaveStatus('⚠ Conflitto concorrenza: ricaricamento...', '#fca5a5');
-            showToast(`⚠️ ${out.error}`);
+          if (isVersionConflictResponse(res, out)) {
+            const savedDraft = { ...(pendingRowDraftEdits.get(rowId) || { [key]: inp.value }) };
+            setSaveStatus('⚠ Conflitto versione: stato aggiornato, testo conservato', '#fca5a5');
+            showToast(
+              `⚠️ ${out.error || 'Conflitto di versione'}: stato ricaricato dal server. Il testo che stavi digitando è stato conservato nella cella per verifica.`
+            );
             await reloadFullState();
+            let lastRestoredInput = null;
+            for (const [dKey, dVal] of Object.entries(savedDraft)) {
+              const restoredInp = Array.from(
+                document.querySelectorAll('.cell-input')
+              ).find((el) => el.dataset.rowId === rowId && el.dataset.key === dKey);
+              if (restoredInp && !restoredInp.readOnly && !restoredInp.disabled) {
+                restoredInp.value = dVal;
+                restoredInp.classList.add('input-invalid');
+                restoredInp.title =
+                  'Testo digitato conservato dopo conflitto di versione: verifica i valori aggiornati e modifica per risalvare.';
+                lastRestoredInput = restoredInp;
+              }
+            }
+            if (lastRestoredInput) lastRestoredInput.focus();
             return;
           }
           if (res.status === 409 && out.code === 'GIACENZA_SUPERATA') {
             setSaveStatus('⚠ Conferma giacenza richiesta', '#fca5a5');
-            openForzaGiacenzaModal(out.error, async ({ operatore: opF, motivo }) => {
-              await sendUpdate({ operatore: opF, _forzaGiacenza: true, _motivoForzatura: motivo });
+            openForzaGiacenzaModal(out.error, async ({ operatore: opF, motivo, password }) => {
+              await sendUpdate({
+                operatore: opF,
+                _forzaGiacenza: true,
+                _motivoForzatura: motivo,
+                _passwordForzatura: password,
+              });
             });
             return;
+          }
+          if (res.status === 422 && out.ambiguous?.quantitaIngresso?.candidates?.length && !extra._confirmedAmbiguous) {
+            const cand = out.ambiguous.quantitaIngresso.candidates[0];
+            if (confirm(`${out.ambiguous.quantitaIngresso.error}\n\nConfermi il salvataggio di ${cand.formatted} Kg?`)) {
+              await sendUpdate({
+                ...extra,
+                _confirmedAmbiguous: { quantitaIngresso: cand.grams },
+              });
+              return;
+            }
           }
           if (!res.ok || !out.ok) {
             setSaveStatus('⚠ Errore validazione riga', '#fca5a5');
             showToast(`⚠️ ${out.error || Object.values(out.errors || {})[0] || 'Modifica non valida'}`);
             return;
           }
+          pendingRowDraftEdits.delete(rowId);
           Object.assign(row, out.row);
-          if (out.quadratura) appState.quadratura = out.quadratura;
+          recomputeLocalQuadratura();
           setSaveStatus('✓ Salvato e tracciato', '#86efac');
           renderKpis(type);
           schedulePreviewUpdate(false);
@@ -3200,8 +3527,7 @@ function bindGlobalEvents() {
       const out = await res.json();
       if (res.ok && out.ok) {
         unlockedPrintedRows.delete(row.id);
-        if (type === 'cdm') appState.cdmRows = out.rows;
-        else appState.csmRows = out.rows;
+        applyLocalPrintConfirm(type, out.markedRows);
         renderAll();
         showToast(`🔒 Riga "${row.partita}" marcata come stampata su Registro Ufficiale!`);
       } else {
@@ -3219,10 +3545,20 @@ function bindGlobalEvents() {
       if (motivo === null) return;
       const res = await fetch(`/api/print/reprint/${type}`, {
         method: 'POST',
-        headers: apiHeaders(),
-        body: JSON.stringify({ operatore, rowIds: [row.id], motivo: motivo.trim() || 'Ristampa riga' }),
+        headers: apiRowHeaders(row),
+        body: JSON.stringify({
+          operatore,
+          rowIds: [row.id],
+          expectedVersion: row.rowVersion || 1,
+          motivo: motivo.trim() || 'Ristampa riga',
+        }),
       });
       const out = await res.json();
+      if (isVersionConflictResponse(res, out)) {
+        showToast(`⚠️ ${out.error || 'La riga è stata aggiornata: stato ricaricato. Riprova la ristampa.'}`);
+        await reloadFullState();
+        return;
+      }
       if (res.ok && out.ok) {
         window.open(out.pdfUrl, '_blank');
         showToast(`✓ Ristampa riga ${row.partita} registrata nell'audit e avviata!`);
@@ -3262,29 +3598,54 @@ function bindGlobalEvents() {
       if (chosenQty === null || !chosenQty.trim()) return;
 
       const doTransfer = async (extra = {}) => {
+        const freshRow = (appState?.cdmRows || []).find((r) => r.id === id) || row;
         const res = await fetch(`/api/transfer-to-csm/${id}`, {
           method: 'POST',
-          headers: apiHeaders(),
+          headers: apiRowHeaders(freshRow),
           body: JSON.stringify({
             operatore,
             quantitaIngresso: chosenQty.trim(),
+            expectedVersion: freshRow.rowVersion || 1,
             ...extra,
           }),
         });
         const out = await res.json();
+        if (isVersionConflictResponse(res, out)) {
+          showToast(
+            `⚠️ ${out.error || 'Conflitto di versione sulla partita CDM'} — Stato ricaricato (quantità inserita: ${chosenQty.trim()} Kg). Riprova il trasferimento.`
+          );
+          await reloadFullState();
+          return;
+        }
         if (res.status === 409 && out.code === 'GIACENZA_SUPERATA') {
-          openForzaGiacenzaModal(out.error, async ({ operatore: opF, motivo }) => {
-            await doTransfer({ operatore: opF, _forzaGiacenza: true, _motivoForzatura: motivo });
+          openForzaGiacenzaModal(out.error, async ({ operatore: opF, motivo, password }) => {
+            await doTransfer({
+              operatore: opF,
+              _forzaGiacenza: true,
+              _motivoForzatura: motivo,
+              _passwordForzatura: password,
+            });
           });
           return;
+        }
+        if (res.status === 422 && out.ambiguous?.quantitaIngresso?.candidates?.length && !extra._confirmedAmbiguous) {
+          const cand = out.ambiguous.quantitaIngresso.candidates[0];
+          if (confirm(`${out.ambiguous.quantitaIngresso.error}\n\nConfermi il trasferimento di ${cand.formatted} Kg?`)) {
+            await doTransfer({
+              ...extra,
+              _confirmedAmbiguous: { quantitaIngresso: cand.grams },
+            });
+            return;
+          }
         }
         if (!res.ok || !out.ok) {
           showToast(`⚠️ ${out.error || 'Impossibile trasferire la partita'}`);
           return;
         }
-        if (out.cdmRows) appState.cdmRows = out.cdmRows;
-        appState.csmRows = out.csmRows;
-        if (out.quadratura) appState.quadratura = out.quadratura;
+        if (out.cdmRow) applyLocalRowUpsert('cdm', out.cdmRow, out.cdmRowIndex);
+        if (out.csmRow) applyLocalRowUpsert('csm', out.csmRow, out.csmRowIndex);
+        if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
+        recomputeLocalQuadratura();
         refreshDatalists();
         renderAll();
         schedulePreviewUpdate(true);
@@ -3315,19 +3676,27 @@ function bindGlobalEvents() {
     const { type, row } = pendingStorno;
     const res = await fetch(`/api/rows/${type}/${row.id}/annulla`, {
       method: 'POST',
-      headers: apiHeaders(),
+      headers: apiRowHeaders(row),
       body: JSON.stringify({
         operatore,
         motivo,
         creaRettifica,
-        expectedVersion: row.rowVersion,
+        expectedVersion: row.rowVersion || 1,
       }),
     });
     const out = await res.json();
-    if (res.status === 409 && out.code === 'CONFLITTO_VERSIONE') {
-      closeStornoModal();
-      showToast(`⚠️ ${out.error}`);
+    if (isVersionConflictResponse(res, out)) {
       await reloadFullState();
+      const refreshedRow = getRowsFor(type).find((r) => r.id === row.id);
+      if (!refreshedRow || refreshedRow.stato === 'ANNULLATA') {
+        closeStornoModal();
+        showToast(`⚠️ ${out.error || 'La riga è già stata annullata o rimossa da un altro operatore.'}`);
+        return;
+      }
+      pendingStorno.row = refreshedRow;
+      errEl.textContent = `${out.error || 'La riga è stata aggiornata da un altro operatore.'} Lo stato è stato ricaricato senza cancellare il motivo digitato: verifica e premi di nuovo Conferma.`;
+      errEl.classList.remove('hidden');
+      showToast('⚠️ Riga aggiornata dal server: motivo di storno conservato, premi di nuovo Conferma.');
       return;
     }
     if (!res.ok || !out.ok) {
@@ -3336,9 +3705,12 @@ function bindGlobalEvents() {
       return;
     }
 
-    if (type === 'cdm') appState.cdmRows = out.rows;
-    else appState.csmRows = out.rows;
-    if (out.quadratura) appState.quadratura = out.quadratura;
+    applyLocalRowUpsert(type, out.row, out.rowIndex);
+    if (out.rettificaRow) {
+      applyLocalRowUpsert(type, out.rettificaRow, out.rettificaIndex);
+    }
+    if (out.volumesSummary) appState.volumesSummary = out.volumesSummary;
+    recomputeLocalQuadratura();
 
     closeStornoModal();
     refreshDatalists();
@@ -3358,9 +3730,11 @@ function bindGlobalEvents() {
     if (!pendingGiacenzaAction) return;
     const operatore = document.getElementById('forzaOperatore').value.trim();
     const motivo = document.getElementById('forzaMotivo').value.trim();
+    const password = document.getElementById('forzaPasswordInput')?.value || '';
     const errEl = document.getElementById('forzaErrorMsg');
-    if (!operatore || motivo.length < 3) {
-      errEl.textContent = 'Inserisci operatore e motivazione (minimo 3 caratteri).';
+    if (!operatore || motivo.length < 15 || !password) {
+      errEl.textContent =
+        'Inserisci operatore, motivazione descrittiva (minimo 15 caratteri) e credenziale di forzatura.';
       errEl.classList.remove('hidden');
       return;
     }
@@ -3368,17 +3742,24 @@ function bindGlobalEvents() {
     document.getElementById('operatoreInput').value = operatore;
     const act = pendingGiacenzaAction;
     closeForzaGiacenzaModal();
-    await act({ operatore, motivo });
+    await act({ operatore, motivo, password });
   });
 
-  // Forzatura riga già stampata su registro ufficiale (password "CLAM")
+  // Forzatura riga già stampata su registro ufficiale (credenziale amministrativa / riautenticazione + motivo >= 15 car.)
   document.getElementById('btnCancelForzaturaClam')?.addEventListener('click', closeForzaturaClamModal);
   document.getElementById('formForzaturaClam')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!pendingForzaturaTarget) return;
-    const pwd = document.getElementById('forzaturaPasswordInput').value.trim();
+    const motivo = (document.getElementById('forzaturaMotivoInput')?.value || '').trim();
+    const pwd = document.getElementById('forzaturaPasswordInput').value;
     const errEl = document.getElementById('forzaturaErrorMsg');
     errEl.classList.add('hidden');
+
+    if (motivo.length < 15) {
+      errEl.textContent = 'Inserisci una motivazione descrittiva di almeno 15 caratteri.';
+      errEl.classList.remove('hidden');
+      return;
+    }
 
     const { type, row, onUnlocked } = pendingForzaturaTarget;
     const res = await fetch('/api/forzatura/verify', {
@@ -3386,24 +3767,55 @@ function bindGlobalEvents() {
       headers: apiHeaders(),
       body: JSON.stringify({
         password: pwd,
+        motivo,
         registro: type,
         idRiga: row.id,
       }),
     });
     const out = await res.json();
     if (!res.ok || !out.ok) {
-      errEl.textContent = out.error || 'Password di forzatura non corretta.';
+      errEl.textContent = out.error || 'Credenziale o motivazione di forzatura non valida.';
       errEl.classList.remove('hidden');
       return;
     }
 
-    unlockedPrintedRows.set(row.id, pwd);
+    const verifiedInfo = { password: pwd, motivo };
+    unlockedPrintedRows.set(row.id, verifiedInfo);
     closeForzaturaClamModal();
     renderRegisterTable(getActiveRegisterType());
     showToast(`🔓 Forzatura attiva sulla riga "${row.partita}": ora puoi modificarla, sostituirla o eliminarla.`);
     if (typeof onUnlocked === 'function') {
-      await onUnlocked(pwd);
+      await onUnlocked(verifiedInfo);
     }
+  });
+
+  // Configurazione / modifica credenziale amministrativa di sblocco forzature (A5)
+  document.getElementById('btnSaveForzaturaUnlock')?.addEventListener('click', async () => {
+    const isConfigured = Boolean(appState?.forzaturaConfigured);
+    const curInp = document.getElementById('forzaturaCurrentPwdCfg');
+    const newInp = document.getElementById('forzaturaNewPwdCfg');
+    const newPassword = newInp?.value || '';
+    const currentPassword = curInp?.value || '';
+    const operatore = getCurrentOperatore() || 'Amministratore';
+
+    const endpoint = isConfigured ? '/api/forzatura/change' : '/api/forzatura/setup';
+    const body = isConfigured
+      ? { operatore, currentPassword, newPassword }
+      : { operatore, password: newPassword };
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: apiHeaders(),
+      body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      showToast(`⚠️ ${out.error || 'Impossibile salvare la credenziale di sblocco.'}`);
+      return;
+    }
+    if (curInp) curInp.value = '';
+    if (newInp) newInp.value = '';
+    await reloadFullState();
+    showToast('✓ Credenziale amministrativa di sblocco salvata in modo sicuro (hash scrypt).');
   });
 
   // Conferma accodamento riga su Lotto/Partita già stampato su registro ufficiale
@@ -3439,35 +3851,65 @@ function bindGlobalEvents() {
     };
 
     const submitSale = async (extra = {}) => {
-      const pwd = extra._passwordForzatura || unlockedPrintedRows.get(row.id) || '';
-      const res = await fetch(`/api/rows/cdm/${encodeURIComponent(row.id)}/vendite`, {
+      const freshRow = (appState?.cdmRows || []).find((r) => r.id === activeVenditeCdmRowId) || row;
+      const unlockInfo = unlockedPrintedRows.get(freshRow.id) || null;
+      const pwd = extra._passwordForzatura || unlockInfo?.password || '';
+      const motStamp = extra._motivoForzaturaStampata || unlockInfo?.motivo || '';
+      const res = await fetch(`/api/rows/cdm/${encodeURIComponent(freshRow.id)}/vendite`, {
         method: 'POST',
-        headers: apiHeaders(),
+        headers: apiRowHeaders(freshRow),
         body: JSON.stringify({
           ...baseSalePayload,
+          expectedVersion: freshRow.rowVersion || 1,
           ...(pwd ? { _passwordForzatura: pwd } : {}),
+          ...(motStamp ? { _motivoForzaturaStampata: motStamp } : {}),
           ...extra,
         }),
       });
       const out = await res.json();
 
+      if (isVersionConflictResponse(res, out)) {
+        await reloadFullState();
+        renderVenditeCdmModalContent({ preserveForm: true });
+        errEl.textContent = `${out.error || 'La partita è stata aggiornata da un altro operatore.'} La giacenza è stata ricaricata senza perdere i dati digitati nel modulo: verifica e premi di nuovo Registra.`;
+        errEl.classList.remove('hidden');
+        showToast('⚠️ Partita aggiornata dal server: dati vendita conservati nel modulo.');
+        return;
+      }
+
       if (res.status === 409 && out.code === 'RIGA_STAMPATA_UFFICIALE') {
-        openForzaturaClamModal('cdm', row, async (verifiedPwd) => {
-          await submitSale({ ...extra, _passwordForzatura: verifiedPwd });
+        openForzaturaClamModal('cdm', freshRow, async (verifiedInfo) => {
+          await submitSale({
+            ...extra,
+            _passwordForzatura: verifiedInfo.password,
+            _motivoForzaturaStampata: verifiedInfo.motivo,
+          });
         });
         return;
       }
 
       if (res.status === 409 && out.code === 'GIACENZA_SUPERATA') {
-        openForzaGiacenzaModal(out.error, async ({ operatore: opF, motivo }) => {
+        openForzaGiacenzaModal(out.error, async ({ operatore: opF, motivo, password }) => {
           await submitSale({
             ...extra,
             operatore: opF,
             _forzaGiacenza: true,
             _motivoForzatura: motivo,
+            _passwordForzatura: password,
           });
         });
         return;
+      }
+
+      if (res.status === 422 && out.ambiguous?.quantita?.candidates?.length && !extra._confirmedAmbiguousQuantita) {
+        const cand = out.ambiguous.quantita.candidates[0];
+        if (confirm(`${out.ambiguous.quantita.error}\n\nConfermi la registrazione di ${cand.formatted} Kg?`)) {
+          await submitSale({
+            ...extra,
+            _confirmedAmbiguousQuantita: cand.grams,
+          });
+          return;
+        }
       }
 
       if (!res.ok || !out.ok) {
@@ -3476,9 +3918,10 @@ function bindGlobalEvents() {
         return;
       }
 
-      appState.cdmRows = out.rows;
-      if (out.quadratura) appState.quadratura = out.quadratura;
-      await reloadFullState();
+      applyLocalRowUpsert('cdm', out.row, out.rowIndex);
+      recomputeLocalQuadratura();
+      refreshDatalists();
+      renderAll();
       renderVenditeCdmModalContent();
       schedulePreviewUpdate(true);
       showToast(
@@ -3643,6 +4086,103 @@ function bindGlobalEvents() {
     await fetch('/api/auth/logout', { method: 'POST' });
     appState = null;
     await checkAuthAndPromptIfNeeded();
+  });
+
+  document.getElementById('btnOpenChangePassword')?.addEventListener('click', () => {
+    openChangePasswordModal(Boolean(appState?.currentUser?.mustChangePassword));
+  });
+  document.getElementById('btnCancelChangePwd')?.addEventListener('click', () => {
+    if (appState?.currentUser?.mustChangePassword) return;
+    document.getElementById('modalChangePassword')?.classList.add('hidden');
+  });
+  document.getElementById('btnLogoutAllSessions')?.addEventListener('click', async () => {
+    await fetch('/api/auth/logout-all', { method: 'POST' });
+    document.getElementById('modalChangePassword')?.classList.add('hidden');
+    appState = null;
+    await checkAuthAndPromptIfNeeded();
+  });
+  document.getElementById('formChangePassword')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('changePwdErrorMsg');
+    errEl?.classList.add('hidden');
+    const currentPassword = document.getElementById('curPwdInput')?.value || '';
+    const newPassword = document.getElementById('newPwdInput')?.value || '';
+    const res = await fetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      if (errEl) {
+        errEl.textContent = out.error || 'Impossibile aggiornare la password.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    document.getElementById('curPwdInput').value = '';
+    document.getElementById('newPwdInput').value = '';
+    document.getElementById('modalChangePassword')?.classList.add('hidden');
+    await reloadFullState();
+    showToast('✓ Password aggiornata e sessione rigenerata!');
+  });
+
+  // Wizard Sicurezza Primo Avvio (M6)
+  document.getElementById('wizardModeSelect')?.addEventListener('change', (e) => {
+    const isEnable = e.target.value === 'enable_auth';
+    document.getElementById('wizardEnableAuthFields')?.classList.toggle('hidden', !isEnable);
+    document.getElementById('wizardDisableAuthFields')?.classList.toggle('hidden', isEnable);
+    document.getElementById('wizardErrorMsg')?.classList.add('hidden');
+  });
+
+  document.getElementById('formFirstRunWizard')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('wizardErrorMsg');
+    errEl?.classList.add('hidden');
+    const mode = document.getElementById('wizardModeSelect')?.value || 'enable_auth';
+    let bodyObj;
+    if (mode === 'enable_auth') {
+      bodyObj = {
+        mode: 'enable_auth',
+        username: (document.getElementById('wizardAdminUsername')?.value || '').trim(),
+        nomeCompleto: (document.getElementById('wizardAdminFullName')?.value || '').trim(),
+        password: document.getElementById('wizardAdminPassword')?.value || '',
+      };
+    } else {
+      const op = (document.getElementById('wizardLocalOperatore')?.value || '').trim();
+      bodyObj = {
+        mode: 'keep_auth_disabled',
+        operatore: op,
+        unlockPassword: document.getElementById('wizardUnlockPassword')?.value || '',
+      };
+      if (op && !/^operatore$/i.test(op)) {
+        localStorage.setItem('clam_operatore', op);
+        const inp = document.getElementById('operatoreInput');
+        if (inp) inp.value = op;
+      }
+    }
+
+    const res = await fetch('/api/security/wizard-choice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(bodyObj),
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) {
+      if (errEl) {
+        errEl.textContent = out.error || 'Controlla i campi del wizard.';
+        errEl.classList.remove('hidden');
+      }
+      return;
+    }
+    document.getElementById('modalFirstRunWizard')?.classList.add('hidden');
+    await reloadFullState();
+    schedulePreviewUpdate(true);
+    showToast(
+      mode === 'enable_auth'
+        ? `✓ Autenticazione attivata — benvenuto ${out.user?.nomeCompleto || ''}!`
+        : '✓ Scelta registrata nell’audit log e credenziale di sblocco configurata.'
+    );
   });
 
   // Audit & Storia Partita (3.3)
@@ -3941,7 +4481,8 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 init();

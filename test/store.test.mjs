@@ -174,7 +174,7 @@ test('1.2 Serializzazione scritture concorrenti: 20 POST simultanee non perdono 
       const requests = Array.from({ length: 20 }, (_, i) =>
         fetch(`http://127.0.0.1:${port}/api/rows/cdm`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Operatore': 'Mario Rossi' },
           body: JSON.stringify({
             partita: `${String(i + 1).padStart(3, '0')}/26`,
             data: '2026-11-30',
