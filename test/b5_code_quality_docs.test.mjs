@@ -77,7 +77,31 @@ test('B5 Qualità del codice e coerenza documentale: versione unica 1.2.0, schem
     );
   }
 
-  // 6) Nessun riferimento residuo a "CLAM" come password nell'intero repository
+  // 6) Suddivisione di server.mjs in moduli di rotte per dominio (auth, rows, print, volumes, catalogs, export, system)
+  const expectedDomainModules = [
+    'auth.mjs',
+    'rows.mjs',
+    'print.mjs',
+    'volumes.mjs',
+    'catalogs.mjs',
+    'export.mjs',
+    'system.mjs',
+  ];
+  const serverSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'server.mjs'), 'utf8');
+  for (const modFile of expectedDomainModules) {
+    assert.equal(
+      fs.existsSync(path.join(ROOT_DIR, 'src', 'routes', modFile)),
+      true,
+      `Modulo di rotte mancante: src/routes/${modFile}`
+    );
+    assert.equal(
+      serverSrc.includes(`./routes/${modFile}`),
+      true,
+      `src/server.mjs deve importare ./routes/${modFile}`
+    );
+  }
+
+  // 7) Nessun riferimento residuo a "CLAM" come password nell'intero repository
   const allFiles = collectRepoTextFiles(ROOT_DIR);
   const badRefPattern = new RegExp('pass' + 'word.*cl' + 'am', 'i');
   for (const filePath of allFiles) {
